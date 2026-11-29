@@ -1,0 +1,7 @@
+build/
+zipper-sieve
+bench_sieve
+*.o
+*.s
+*.dSYM/
+.DS_Store
