@@ -1,4 +1,5 @@
 #include "zipper_sieve.h"
+#include "sieve.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,8 +24,6 @@ static uint64_t isqrt_u64_nomul(uint64_t n)
 
 static inline uint64_t walk_scale_even_delta(WalkCold *c, uint64_t delta)
 {
-    /* All gaps between odd survivors >= 1 in W_{<p} (p >= 3) are even!
-       If a synthetic fault test passes an odd delta, handle cleanly via +prime. */
     uint64_t odd_extra = (delta & UINT64_C(1)) ? c->prime : 0;
     uint64_t k = delta >> 1;
     if (k < 19u)
@@ -35,7 +34,6 @@ static inline uint64_t walk_scale_even_delta(WalkCold *c, uint64_t delta)
         uint32_t new_cap = old_cap ? old_cap : 32u;
         while (new_cap <= k)
             new_cap <<= 1;
-        /* sizeof(uint64_t) == 8 (1 << 3) */
         uint64_t *ext = realloc(c->step_ext, (size_t)new_cap << 3);
         if (!ext)
             abort();
@@ -98,10 +96,6 @@ static void mzip_seek_open(const WheelDag *dag, uint32_t root_ref,
     }
     c->mdepth = d;
 }
-
-/* =========================================================================
-   Generic Recursive Pure-Span DAG Strike Walk (0 coords, 0 mul/div)
-   ========================================================================= */
 
 static uint32_t dag_strike_walk(WheelDag *dag, uint32_t ref, uint64_t *ord,
                                 uint64_t (*next_ord_cb)(void *ctx), void *ctx)
@@ -193,8 +187,6 @@ static void palindromic_advance_wheel(WheelDag *dag, uint32_t w_prev, uint32_t h
     ctx.periodic_ref = h_prev;
     ctx.strikes = 0;
     walk_cold_init(&ctx.cold, q, 0);
-    /* Start MultiplierZipper at unit 1 (offset 1 in H_prev) so first strike is 1*q = q,
-       followed by q*r for each remaining OPEN r in H_prev! */
     mzip_seek_open(dag, h_prev, 1u, &ctx.cold);
     uint64_t ord = q;
     uint32_t h_q = dag_strike_walk(dag, raw_half, &ord, half_wheel_step_cb, &ctx);
@@ -215,18 +207,14 @@ uint32_t zipper_build_palindromic_wheel(WheelDag *dag, uint32_t max_prime,
     if (max_prime <= 2u)
         return dag->ref_seed;
 
-    /* Base H_3 on [0, 3) = [GAP(1), OPEN(1), GAP(1)], W_3 on [0, 6) */
     uint32_t h_cur = wheel_dag_concat(dag, dag->ref_seed, wheel_dag_gap(dag, 1));
     if (strikes_out)
-        *strikes_out += 1u; /* Strike of 3 at midpoint */
+        *strikes_out += 1u;
     uint32_t w_cur = wheel_dag_close_palindrome(dag, h_cur);
     if (max_prime == 3u)
         return w_cur;
 
     for (;;) {
-        /* Next prime is always the second OPEN of w_cur (at index 1 + gap_after_1)!
-           In W_p, index 0 is GAP(1), index 1 is OPEN(1), followed by GAP(q - 2),
-           then OPEN(1) at q! Let's read q directly from w_cur! */
         WalkCold tmp;
         walk_cold_init(&tmp, 3, 0);
         mzip_seek_open(dag, w_cur, 1u, &tmp);
@@ -265,12 +253,10 @@ struct ZipperChunkBank {
     WheelDag *dag;
     uint32_t w13_ref;
 
-    /* Primes >= 17 registered in discovery order (q_0=17, q_1=19, ...) */
     uint64_t *primes;
     uint32_t prime_count;
     uint32_t prime_cap;
 
-    /* Persistent strikers for small primes q_i <= sqrt((chunk_count) * 30030) */
     WalkCold *strikers;
     uint64_t *striker_ord;
     uint32_t striker_count;
@@ -329,8 +315,6 @@ static uint64_t striker_step_cb(void *vctx)
     WalkCold *c = ctx->striker;
     if (ctx->at_unit_strike) {
         ctx->at_unit_strike = false;
-        /* Just struck 1 * q at offset q in Chunk 0; next strike is q^2,
-           which sits at offset q*(q - 1) - 1 after q + 1! */
         return wheel_shift_add_mul(c->prime, c->prime - 1u) - 1u;
     }
     uint64_t delta = striker_next_delta(ctx->bank, c);
@@ -373,7 +357,6 @@ static void chunk_bank_destroy(ZipperChunkBank *b)
 
 static uint32_t chunk_bank_register_prime(ZipperChunkBank *b, uint64_t p)
 {
-    /* Avoid duplicate registration if base wheel discovery already registered 17 */
     if (b->prime_count > 0 && b->primes[b->prime_count - 1u] >= p) {
         for (uint32_t i = 0; i < b->prime_count; ++i)
             if (b->primes[i] == p)
@@ -405,10 +388,8 @@ static void chunk_bank_ensure_striker(ZipperChunkBank *b, uint32_t idx, uint32_t
         walk_cold_init(&b->strikers[i], q, i);
         b->strikers[i].chunk_idx = 0;
         if (start_chunk == 0) {
-            /* Will be sought on chunk[0].ver[i] right before striking Chunk 0 */
             b->striker_ord[i] = q;
         } else {
-            /* q > 173: q^2 >= 32041 is in chunk >= 1; Chunk 0 is already built! */
             uint32_t c0_ref = chunk_bank_get_ref(b, i, 0);
             mzip_seek_open(b->dag, c0_ref, q, &b->strikers[i]);
             uint64_t sq = wheel_shift_add_mul(q, q);
@@ -432,9 +413,7 @@ static void chunk_bank_build_next(ZipperChunkBank *b)
     uint64_t hi = wheel_shift_add_mul(CHUNK_SPAN, (uint64_t)c + 1u);
     uint64_t freeze_q = isqrt_u64_nomul(hi);
 
-    /* Ensure all primes in [17 .. freeze_q] are known from Chunk 0 if needed! */
     if (c > 0 && (b->prime_count == 0 || b->primes[b->prime_count - 1u] <= freeze_q)) {
-        /* Extract primes up to freeze_q + 32 directly from Chunk 0's frozen_ref! */
         uint32_t c0 = b->records[0].frozen_ref;
         WalkCold scan;
         walk_cold_init(&scan, 3, 0);
@@ -499,7 +478,7 @@ static uint32_t chunk_bank_get_ref(ZipperChunkBank *b, uint32_t ver_idx, uint32_
 }
 
 /* =========================================================================
-   1. Production Pure Zipper Wheel Sieve (ZipperSieve)
+   POC2 Core: Wide 16-ary Slot-Parked Zipper + Exponential Finger LCA
    ========================================================================= */
 
 static uint32_t sieve_alloc_walk(ZipperSieve *s, uint64_t prime, uint64_t initial_ord,
@@ -523,7 +502,6 @@ static uint32_t sieve_alloc_walk(ZipperSieve *s, uint64_t prime, uint64_t initia
     s->cold[id].chunk_idx = 0;
 
     if (periodic_wheel_ref != REF_NONE) {
-        /* Base primes 5, 7, 11, 13, 17: periodic wheel stored in ver_idx | (1<<31) */
         s->cold[id].ver_idx = periodic_wheel_ref | UINT32_C(0x80000000);
         mzip_seek_open(&s->dag, periodic_wheel_ref, prime, &s->cold[id]);
     } else {
@@ -533,7 +511,7 @@ static uint32_t sieve_alloc_walk(ZipperSieve *s, uint64_t prime, uint64_t initia
     return id;
 }
 
-static uint64_t sieve_walk_next_delta(ZipperSieve *s, WalkCold *c)
+static inline uint64_t sieve_walk_next_delta(ZipperSieve *s, WalkCold *c)
 {
     if (c->ver_idx & UINT32_C(0x80000000)) {
         uint32_t wref = c->ver_idx & UINT32_C(0x7fffffff);
@@ -544,11 +522,9 @@ static uint64_t sieve_walk_next_delta(ZipperSieve *s, WalkCold *c)
 
 static void sieve_record_discovered_prime(ZipperSieve *s, uint64_t p)
 {
-    if (p >= 17u && s->chunks) {
-        /* Only register in chunk bank if p <= 65536 (or within sqrt of max chunk) */
-        if (p <= UINT64_C(65536))
-            chunk_bank_register_prime(s->chunks, p);
-    }
+    if (p >= 17u && s->chunks && p <= UINT64_C(65536))
+        chunk_bank_register_prime(s->chunks, p);
+
     if (s->max_limit_hint > 0 && p > s->sqrt_limit_hint)
         return;
 
@@ -566,92 +542,286 @@ static void sieve_record_discovered_prime(ZipperSieve *s, uint64_t p)
     s->dormant[s->dormant_count++] = (DormantPrime){ .prime = p, .square = sq };
 }
 
+static inline void sieve_push_wide_frame(ZipperSieve *s, uint32_t node_id,
+                                         uint64_t sub_start, uint32_t due_list)
+{
+    ZipFrame16 *f = &s->wstack[s->wdepth++];
+    f->sub_start = sub_start;
+    f->sub_end = sub_start + s->wdag.node_extent[node_id];
+    f->node_id = node_id;
+    f->cur_slot = 0; /* Next unentered slot index */
+    f->arity = s->wdag.node_arity[node_id];
+    uint32_t mask = 0;
+    if (due_list != WALK_NONE) {
+        const WideNode16 *n = &s->wdag.nodes[node_id];
+        uint32_t wid = due_list;
+        while (wid != WALK_NONE) {
+            uint32_t nxt = s->hot[wid].next_walk;
+            ++s->wide_cmps;
+            uint32_t ord32 = (uint32_t)s->hot[wid].ordinary;
+            uint32_t slot = wide16_find_slot(n->child_end, ord32);
+            uint32_t prev_end = slot ? n->child_end[slot - 1u] : 0u;
+            uint32_t bit = UINT32_C(1) << slot;
+            s->hot[wid].ordinary = (uint64_t)(ord32 - prev_end);
+            s->hot[wid].next_walk = (mask & bit) ? f->slot_waiters[slot] : WALK_NONE;
+            f->slot_waiters[slot] = wid;
+            mask |= bit;
+            wid = nxt;
+        }
+    }
+    f->waiter_mask = mask;
+}
+
+/* Exponential Finger Search up wstack[0..wdepth-1] (O(log log p) probes!)
+   followed by 1 branchless 16-way NEON slot placement at the LCA frame. */
+static inline void sieve_park_walk_finger_lca(ZipperSieve *s, uint32_t wid,
+                                              uint64_t target_rel)
+{
+    if (s->wdepth == 0 || target_rel >= s->wstack[0].sub_end) {
+        uint64_t base_end = s->wdepth ? s->wstack[0].sub_end : s->win_ext;
+        s->hot[wid].ordinary = target_rel - base_end;
+        s->hot[wid].next_walk = s->overflow_waiters;
+        s->overflow_waiters = wid;
+        return;
+    }
+
+    uint32_t bot = s->wdepth - 1u;
+    ++s->lca_probes;
+    uint32_t d_star = 0;
+    if (target_rel < s->wstack[bot].sub_end) {
+        d_star = bot;
+    } else {
+        uint32_t step = 1u;
+        uint32_t hi_fail = bot;
+        uint32_t lo_ok = 0;
+        for (;;) {
+            if (step >= hi_fail) {
+                lo_ok = 0;
+                break;
+            }
+            uint32_t probe = hi_fail - step;
+            ++s->lca_probes;
+            if (target_rel < s->wstack[probe].sub_end) {
+                lo_ok = probe;
+                break;
+            }
+            hi_fail = probe;
+            step <<= 1;
+        }
+        while (lo_ok + 1u < hi_fail) {
+            uint32_t mid = (lo_ok + hi_fail) >> 1;
+            ++s->lca_probes;
+            if (target_rel < s->wstack[mid].sub_end)
+                lo_ok = mid;
+            else
+                hi_fail = mid;
+        }
+        d_star = lo_ok;
+    }
+
+    ZipFrame16 *f = &s->wstack[d_star];
+    const WideNode16 *n = &s->wdag.nodes[f->node_id];
+    uint32_t local_ord = (uint32_t)(target_rel - f->sub_start);
+    ++s->wide_cmps;
+    uint32_t slot = wide16_find_slot(n->child_end, local_ord);
+    uint32_t prev_end = n->child_end[slot - 1u];
+    uint32_t bit = UINT32_C(1) << slot;
+    s->hot[wid].ordinary = (uint64_t)(local_ord - prev_end);
+    s->hot[wid].next_walk = (f->waiter_mask & bit) ? f->slot_waiters[slot] : WALK_NONE;
+    f->slot_waiters[slot] = wid;
+    f->waiter_mask |= bit;
+}
+
+static inline bool sieve_step_to_next_leaf(ZipperSieve *s, bool count_mode,
+                                           uint64_t limit, uint64_t *skipped_primes)
+{
+    uint64_t record_horizon = s->max_limit_hint ? s->sqrt_limit_hint : UINT64_MAX;
+    while (s->wdepth > 0) {
+        ZipFrame16 *f = &s->wstack[s->wdepth - 1u];
+        uint32_t slot = f->cur_slot;
+        if (slot >= f->arity) {
+            --s->wdepth;
+            continue;
+        }
+
+        /* O(1) Multi-Slot Bitmask Jump in Count Mode! */
+        if (count_mode &&
+            (s->win_start + f->sub_start) > record_horizon &&
+            (s->win_start + f->sub_end) <= limit + 1u) {
+            const WideOpens16 *op = &s->wdag.opens16[f->node_id];
+            if (f->waiter_mask == 0) {
+                uint32_t lo_cum = slot ? op->cum_opens[slot - 1u] : 0u;
+                *skipped_primes += (uint64_t)(op->cum_opens[f->arity - 1u] - lo_cum);
+                ++s->subtree_skips;
+                s->win_rel = f->sub_end;
+                --s->wdepth;
+                continue;
+            }
+            uint32_t next_act = (uint32_t)__builtin_ctz(f->waiter_mask);
+            if (next_act > slot) {
+                uint32_t lo_cum = slot ? op->cum_opens[slot - 1u] : 0u;
+                *skipped_primes += (uint64_t)(op->cum_opens[next_act - 1u] - lo_cum);
+                ++s->subtree_skips;
+                slot = next_act;
+            }
+        }
+
+        f->cur_slot = slot + 1u;
+        uint32_t bit = UINT32_C(1) << slot;
+        uint32_t due = WALK_NONE;
+        if (f->waiter_mask & bit) {
+            f->waiter_mask &= ~bit;
+            due = f->slot_waiters[slot];
+        }
+
+        const WideNode16 *n = &s->wdag.nodes[f->node_id];
+        uint32_t child = n->child_ref[slot];
+
+        uint64_t slot_lo = f->sub_start + (slot ? (uint64_t)n->child_end[slot - 1u] : 0u);
+        uint64_t slot_hi = f->sub_start + (uint64_t)n->child_end[slot];
+        uint32_t tag = wide_tag(child);
+
+        if (due == WALK_NONE) {
+            if (tag == WIDE_TAG_GAP) {
+                ++s->subtree_skips;
+                s->win_rel = slot_hi;
+                continue;
+            }
+            /* O(1) Entire Strike-Free Subtree Short-Circuit in Count Mode! */
+            if (count_mode &&
+                (s->win_start + slot_lo) > record_horizon &&
+                (s->win_start + slot_hi) <= limit + 1u) {
+                ++s->subtree_skips;
+                *skipped_primes += wide_opens(&s->wdag, child);
+                s->win_rel = slot_hi;
+                continue;
+            }
+            if (tag == WIDE_TAG_OPEN) {
+                s->win_rel = slot_lo;
+                s->focus_ref = child;
+                s->due_here = WALK_NONE;
+                return true;
+            }
+            sieve_push_wide_frame(s, wide_id(child), slot_lo, WALK_NONE);
+            continue;
+        }
+
+        /* due != WALK_NONE */
+        if (tag == WIDE_TAG_NODE) {
+            sieve_push_wide_frame(s, wide_id(child), slot_lo, due);
+            continue;
+        }
+
+        s->win_rel = slot_lo;
+        s->focus_ref = child;
+        s->due_here = due;
+        return true;
+    }
+
+    s->focus_active = false;
+    s->focus_ref = WIDE_NONE;
+    s->due_here = WALK_NONE;
+    return false;
+}
+
 static void sieve_open_next_window(ZipperSieve *s, uint64_t caller_limit)
 {
-    /* Epoch table:
-       stage 0: [2, 6)       using Repeat(2, W_2)   -> promotes W_2 -> W_3 (retires 3)
-       stage 1: [6, 30)      using Repeat(4, W_3)   -> promotes W_3 -> W_5 (retires 5)
-       stage 2: [30, 210)    using Repeat(6, W_5)   -> promotes W_5 -> W_7 (retires 7)
-       stage 3: [210, 2310)  using Repeat(10, W_7)  -> promotes W_7 -> W_11 (retires 11)
-       stage 4: [2310, 30030) using Repeat(12, W_11) -> promotes W_11 -> W_13 (retires 13)
-       stage 5: [30030, 510510) using Repeat(16, W_13) -> promotes W_13 -> W_17 (retires 17)
-       stage 6+: [pos, pos + k*510510) using Repeat(k, W_17) */
+    static const uint32_t kStagePrimes[7] = { 3, 5, 7, 11, 13, 17, 19 };
+    static const uint32_t kStageCopies[7] = { 2, 4, 6, 10, 12, 16, 18 };
 
-    static const uint32_t kStagePrimes[6] = { 3, 5, 7, 11, 13, 17 };
-    static const uint32_t kStageCopies[6] = { 2, 4, 6, 10, 12, 16 };
+    s->win_start += s->win_ext;
+    s->win_rel = 0;
 
-    /* Complete promotion from previous epoch if cursor just finished stages 0..5 */
-    if (s->cursor_pos > 2u && s->epoch_stage <= 6u) {
+    uint64_t target = s->max_limit_hint > caller_limit ? s->max_limit_hint : caller_limit;
+
+    /* Dynamic Palindromic Base-Wheel Promotion (now scaling through W_19 and beyond!) */
+    if (s->win_start > 2u && s->epoch_stage <= 7u) {
         uint32_t prev_stage = s->epoch_stage - 1u;
         uint32_t promote_p = kStagePrimes[prev_stage];
 
-        /* Retire promote_p from overflow_waiters (its multiples are now structural GAPs!) */
-        uint32_t kept = WALK_NONE;
-        uint32_t wid = s->overflow_waiters;
-        while (wid != WALK_NONE) {
-            uint32_t nxt = s->hot[wid].next_walk;
-            if (s->cold[wid].prime != promote_p) {
-                s->hot[wid].next_walk = kept;
-                kept = wid;
+        bool should_promote = true;
+        if (promote_p >= 19u && target > 0 && target < UINT64_C(20000000))
+            should_promote = false;
+
+        if (should_promote) {
+            uint32_t kept = WALK_NONE;
+            uint32_t wid = s->overflow_waiters;
+            while (wid != WALK_NONE) {
+                uint32_t nxt = s->hot[wid].next_walk;
+                if (s->cold[wid].prime != promote_p) {
+                    s->hot[wid].next_walk = kept;
+                    kept = wid;
+                }
+                wid = nxt;
             }
-            wid = nxt;
-        }
-        s->overflow_waiters = kept;
+            s->overflow_waiters = kept;
 
-        if (promote_p == 3u) {
-            s->base_half_ref = wheel_dag_concat(&s->dag, s->dag.ref_seed,
-                                                wheel_dag_gap(&s->dag, 1));
-            ++s->palindromic_strikes;
-            s->base_wheel_ref = wheel_dag_close_palindrome(&s->dag, s->base_half_ref);
-            s->base_period = 6u;
-            s->base_prime = 3u;
-        } else {
-            uint32_t w_next = REF_NONE, h_next = REF_NONE;
-            palindromic_advance_wheel(&s->dag, s->base_wheel_ref, s->base_half_ref,
-                                      promote_p, &w_next, &h_next, &s->palindromic_strikes);
-            s->base_wheel_ref = w_next;
-            s->base_half_ref = h_next;
-            s->base_period = wheel_extent(&s->dag, w_next);
-            s->base_prime = promote_p;
-
-            if (promote_p == 13u && !s->chunks) {
-                s->chunks = chunk_bank_create(&s->dag, s->base_wheel_ref);
-                /* Register primes >= 17 already discovered during [6, 2310)! */
-                for (uint32_t d = 0; d < s->dormant_count; ++d) {
-                    if (s->dormant[d].prime >= 17u)
-                        chunk_bank_register_prime(s->chunks, s->dormant[d].prime);
+            if (promote_p == 3u) {
+                s->base_half_ref = wheel_dag_concat(&s->dag, s->dag.ref_seed,
+                                                    wheel_dag_gap(&s->dag, 1));
+                ++s->palindromic_strikes;
+                s->base_wheel_ref = wheel_dag_close_palindrome(&s->dag, s->base_half_ref);
+            } else {
+                uint32_t w_next = REF_NONE, h_next = REF_NONE;
+                palindromic_advance_wheel(&s->dag, s->base_wheel_ref, s->base_half_ref,
+                                          promote_p, &w_next, &h_next, &s->palindromic_strikes);
+                s->base_wheel_ref = w_next;
+                s->base_half_ref = h_next;
+                if (promote_p == 13u && !s->chunks) {
+                    s->chunks = chunk_bank_create(&s->dag, s->base_wheel_ref);
+                    for (uint32_t d = 0; d < s->dormant_count; ++d) {
+                        if (s->dormant[d].prime >= 17u)
+                            chunk_bank_register_prime(s->chunks, s->dormant[d].prime);
+                    }
                 }
             }
+            s->wide_base_ref = wide_dag_compile_wheel(&s->wdag, &s->dag, s->base_wheel_ref);
+            s->base_period = wide_extent(&s->wdag, s->wide_base_ref);
+            s->base_prime = promote_p;
+            SIEVE_HOOK_COMPLETE(s, promote_p, s->base_wheel_ref, s->base_period);
+        } else {
+            s->epoch_stage = 8u;
         }
-        SIEVE_HOOK_COMPLETE(s, promote_p, s->base_wheel_ref, s->base_period);
     }
 
     uint64_t copies = 1u;
     if (s->epoch_stage < 6u) {
         copies = kStageCopies[s->epoch_stage];
         ++s->epoch_stage;
-    } else {
-        s->epoch_stage = 7u; /* Stay in steady-state W_17 mode without re-promoting */
-        uint64_t target = s->max_limit_hint > caller_limit ? s->max_limit_hint : caller_limit;
-        if (target >= s->cursor_pos) {
-            uint64_t need = (target - s->cursor_pos) + 1u;
+    } else if (s->epoch_stage == 6u) {
+        /* At x = 510,510 (W_17): only run full 18-copy epoch to 9,699,690 if
+           target >= 20,000,000 (or unbounded); otherwise size tightly! */
+        if (target == 0 || target >= UINT64_C(20000000)) {
+            copies = kStageCopies[6]; /* 18 copies -> 9,699,690 */
+            ++s->epoch_stage;
+        } else {
+            s->epoch_stage = 8u;
+            uint64_t need = (target >= s->win_start) ? ((target - s->win_start) + 1u) : 1u;
             uint64_t span = s->base_period;
-            while (span < need && copies < 32u) {
-                copies <<= 1;
-                span <<= 1;
+            while (span < need && copies < 16u) {
+                ++copies;
+                span += s->base_period;
+            }
+        }
+    } else {
+        s->epoch_stage = 8u;
+        if (target >= s->win_start) {
+            uint64_t need = (target - s->win_start) + 1u;
+            uint64_t span = s->base_period;
+            while (span < need && copies < 16u &&
+                   span + s->base_period <= (uint64_t)WIDE_MAX_SPAN32) {
+                ++copies;
+                span += s->base_period;
             }
         }
     }
 
-    uint32_t win_root = wheel_dag_repeat(&s->dag, s->base_wheel_ref, copies);
-    uint64_t win_ext = wheel_extent(&s->dag, win_root);
-    uint64_t win_start = s->cursor_pos;
-    uint64_t win_end = win_start + win_ext;
-    s->window_end = win_end;
+    uint32_t win_root = wide_dag_repeat(&s->wdag, s->wide_base_ref, copies);
+    uint64_t win_ext = wide_extent(&s->wdag, win_root);
+    uint64_t win_end = s->win_start + win_ext;
+    s->win_ext = win_ext;
 
-
-
-    /* Partition existing overflow_waiters into due_here vs still-overflowing */
+    /* Partition existing overflow_waiters */
     uint32_t due = WALK_NONE;
     uint32_t next_over = WALK_NONE;
     uint32_t wid = s->overflow_waiters;
@@ -672,13 +842,10 @@ static void sieve_open_next_window(ZipperSieve *s, uint64_t caller_limit)
     while (s->dormant_head < s->dormant_count &&
            s->dormant[s->dormant_head].square < win_end) {
         DormantPrime dp = s->dormant[s->dormant_head++];
-        uint64_t init_ord = dp.square - win_start;
+        uint64_t init_ord = dp.square - s->win_start;
         uint32_t p_wheel = REF_NONE;
         uint32_t v_idx = 0;
         if (dp.prime <= 17u) {
-            /* Base prime 5, 7, 11, 13, 17 uses its exact predecessor base wheel!
-               Note: when 5 activates at x=6, base_wheel is W_3!
-               When 7, 11, 13 activate at x=30: 7 needs W_5, 11 needs W_7, 13 needs W_11! */
             uint32_t prev_p = (dp.prime == 5u) ? 3u :
                               (dp.prime == 7u) ? 5u :
                               (dp.prime == 11u) ? 7u :
@@ -708,28 +875,48 @@ static void sieve_open_next_window(ZipperSieve *s, uint64_t caller_limit)
         due = new_id;
     }
 
-    s->depth = 0;
-    s->focus_ref = win_root;
-    s->due_here = due;
+    s->wdepth = 0;
     s->overflow_waiters = next_over;
     s->focus_active = true;
+    s->focus_ref = WIDE_NONE;
+    s->due_here = WALK_NONE;
+
+    if (wide_tag(win_root) == WIDE_TAG_NODE) {
+        sieve_push_wide_frame(s, wide_id(win_root), 0u, due);
+    } else {
+        s->focus_ref = win_root;
+        s->due_here = due;
+    }
 }
 
-static inline void sieve_pop_to_next_sibling(ZipperSieve *s)
+static inline void sieve_consume_strike_leaf(ZipperSieve *s)
 {
-    while (s->depth > 0) {
-        ZipFrame *f = &s->stack[s->depth - 1u];
-        if (f->in_right == 0) {
-            f->in_right = 1u;
-            s->focus_ref = f->right_ref;
-            s->due_here = f->right_waiters;
-            f->right_waiters = WALK_NONE;
-            return;
-        }
-        --s->depth;
+    uint64_t strike_rel = s->win_rel;
+    uint64_t leaf_end = strike_rel + 1u;
+    uint32_t cur = s->focus_ref;
+    uint32_t count_here = 0;
+    uint32_t wid = s->due_here;
+
+    while (wid != WALK_NONE) {
+        uint32_t nxt = s->hot[wid].next_walk;
+        WalkCold *c = &s->cold[s->hot[wid].cold_id];
+        if (count_here > 0 || wide_tag(cur) != WIDE_TAG_OPEN)
+            ++s->wasted_hits;
+        ++count_here;
+        ++s->deferred_strikes;
+
+        SIEVE_HOOK_STRIKE(s, c->prime, s->win_start + strike_rel,
+                          wide_tag(cur) == WIDE_TAG_OPEN ? 1u : 0u, 1u);
+
+        uint64_t delta = sieve_walk_next_delta(s, c);
+        uint64_t step = walk_scale_even_delta(c, delta);
+        uint64_t target_rel = leaf_end + (step - 1u);
+        sieve_park_walk_finger_lca(s, wid, target_rel);
+        wid = nxt;
     }
-    s->focus_active = false;
-    s->focus_ref = REF_NONE;
+
+    s->win_rel = leaf_end;
+    s->focus_ref = WIDE_NONE;
     s->due_here = WALK_NONE;
 }
 
@@ -738,19 +925,24 @@ ZipperSieve *zipper_sieve_open(uint64_t max_limit_hint, const SieveHooks *hooks)
     ZipperSieve *s = calloc(1, sizeof(*s));
     if (!s)
         return NULL;
-    if (!wheel_dag_init(&s->dag, 16384u)) {
+    if (!wheel_dag_init(&s->dag, 16384u) || !wide_dag_init(&s->wdag, 16384u)) {
+        wheel_dag_destroy(&s->dag);
+        wide_dag_destroy(&s->wdag);
         free(s);
         return NULL;
     }
     SIEVE_BIND_HOOKS(s, hooks);
     s->base_wheel_ref = s->dag.ref_seed;
     s->base_half_ref = REF_NONE;
+    s->wide_base_ref = wide_dag_compile_wheel(&s->wdag, &s->dag, s->base_wheel_ref);
     s->base_period = 2u;
     s->base_prime = 2u;
     s->epoch_stage = 0;
     s->due_here = WALK_NONE;
     s->overflow_waiters = WALK_NONE;
-    s->cursor_pos = 2u;
+    s->win_start = 2u;
+    s->win_rel = 0;
+    s->win_ext = 0;
     s->max_limit_hint = max_limit_hint;
     s->sqrt_limit_hint = max_limit_hint ? isqrt_u64_nomul(max_limit_hint) : 0;
     return s;
@@ -767,170 +959,93 @@ int zipper_sieve_next(ZipperSieve *s, uint64_t limit, uint64_t *prime_out)
         return 1;
     }
 
-    while (s->cursor_pos <= limit) {
-        if (!s->focus_active)
-            sieve_open_next_window(s, limit);
-
-        uint32_t cur = s->focus_ref;
-        uint32_t due = s->due_here;
-
-        /* Fast Subtree Path: zero active walks due anywhere inside cur! */
-        if (due == WALK_NONE) {
-            if (wheel_kind(&s->dag, cur) == WHEEL_GAP) {
-                ++s->gap_subtree_skips;
-                s->cursor_pos += wheel_extent(&s->dag, cur);
-                sieve_pop_to_next_sibling(s);
-                continue;
-            }
-            while (wheel_kind(&s->dag, cur) == WHEEL_CONCAT) {
-                uint32_t l = wheel_left(&s->dag, cur);
-                uint32_t r = wheel_right(&s->dag, cur);
-                if (wheel_kind(&s->dag, l) == WHEEL_GAP) {
-                    /* Inline O(1) left-gap bypass without pushing a frame! */
-                    ++s->gap_subtree_skips;
-                    s->cursor_pos += wheel_extent(&s->dag, l);
-                    cur = r;
-                } else {
-                    s->stack[s->depth++] = (ZipFrame){
-                        .right_extent = wheel_extent(&s->dag, r),
-                        .start_pos = s->cursor_pos,
-                        .built_left = REF_NONE,
-                        .right_ref = r,
-                        .right_waiters = WALK_NONE,
-                        .in_right = 0
-                    };
-                    cur = l;
-                }
-            }
-            if (wheel_kind(&s->dag, cur) == WHEEL_GAP) {
-                ++s->gap_subtree_skips;
-                s->cursor_pos += wheel_extent(&s->dag, cur);
-                sieve_pop_to_next_sibling(s);
-                continue;
-            }
-
-            /* WHEEL_OPEN with zero walks due -> Guaranteed Prime! */
-            uint64_t p = s->cursor_pos;
-            if (p > limit) {
-                /* Keep focus_ref parked right on this un-emitted prime leaf for later! */
-                s->focus_ref = cur;
-                s->due_here = WALK_NONE;
+    uint64_t dummy_skips = 0;
+    for (;;) {
+        if (!s->focus_active) {
+            if (s->win_start + s->win_ext > limit)
                 return 0;
-            }
-            if (p >= 5u)
-                sieve_record_discovered_prime(s, p);
-            SIEVE_HOOK_DISCOVER(s, p, ((SieveHookView){ p, s->window_end, cur, s->depth }));
-            s->cursor_pos = p + 1u;
-            sieve_pop_to_next_sibling(s);
-            *prime_out = p;
+            sieve_open_next_window(s, limit);
+        }
+
+        if (s->focus_ref == WIDE_NONE) {
+            if (!sieve_step_to_next_leaf(s, false, limit, &dummy_skips))
+                continue;
+        }
+
+        uint64_t pos = s->win_start + s->win_rel;
+        if (pos > limit)
+            return 0;
+
+        if (s->due_here == WALK_NONE) {
+            if (pos >= 5u)
+                sieve_record_discovered_prime(s, pos);
+            SIEVE_HOOK_DISCOVER(s, pos,
+                                ((SieveHookView){ pos, s->win_start + s->win_ext,
+                                                  s->focus_ref, s->wdepth }));
+            s->win_rel += 1u;
+            s->focus_ref = WIDE_NONE;
+            *prime_out = pos;
             return 1;
         }
 
-        /* Active Routing Path: descend Concat splitting due_here in-place */
-        while (wheel_kind(&s->dag, cur) == WHEEL_CONCAT) {
-            uint32_t l = wheel_left(&s->dag, cur);
-            uint32_t r = wheel_right(&s->dag, cur);
-            uint64_t lext = wheel_extent(&s->dag, l);
-            uint64_t rext = wheel_extent(&s->dag, r);
+        sieve_consume_strike_leaf(s);
+    }
+}
 
-            uint32_t l_due = WALK_NONE;
-            uint32_t r_due = WALK_NONE;
-            uint32_t wid = due;
-            while (wid != WALK_NONE) {
-                ++s->splits;
-                uint32_t nxt = s->hot[wid].next_walk;
-                if (s->hot[wid].ordinary < lext) {
-                    s->hot[wid].next_walk = l_due;
-                    l_due = wid;
-                } else {
-                    s->hot[wid].ordinary -= lext;
-                    s->hot[wid].next_walk = r_due;
-                    r_due = wid;
-                }
-                wid = nxt;
-            }
-            s->stack[s->depth++] = (ZipFrame){
-                .right_extent = rext,
-                .start_pos = s->cursor_pos,
-                .built_left = REF_NONE,
-                .right_ref = r,
-                .right_waiters = r_due,
-                .in_right = 0
-            };
-            cur = l;
-            due = l_due;
-            if (due == WALK_NONE)
+uint64_t zipper_sieve_count(uint64_t limit, ZipperTelemetry *tel_out)
+{
+    if (limit < 2u) {
+        if (tel_out)
+            memset(tel_out, 0, sizeof(*tel_out));
+        return 0;
+    }
+    ZipperSieve *s = zipper_sieve_open(limit, NULL);
+    if (!s)
+        abort();
+
+    s->reported_two = true;
+    uint64_t count = 1u; /* Prime 2 */
+
+    for (;;) {
+        if (!s->focus_active) {
+            if (s->win_start + s->win_ext > limit)
                 break;
+            sieve_open_next_window(s, limit);
         }
 
-        if (due == WALK_NONE) {
-            s->focus_ref = cur;
-            s->due_here = WALK_NONE;
-            continue;
+        if (s->focus_ref == WIDE_NONE) {
+            uint64_t skipped_opens = 0;
+            bool got = sieve_step_to_next_leaf(s, true, limit, &skipped_opens);
+            count += skipped_opens;
+            if (!got)
+                continue;
         }
 
-        /* Reached a leaf with due != WALK_NONE:
-           By Unique-SPF Bijection, cur MUST be WHEEL_OPEN and |due| == 1! */
-        uint64_t strike_pos = s->cursor_pos;
-        if (strike_pos > limit) {
-            s->focus_ref = cur;
-            s->due_here = due;
-            return 0;
+        uint64_t pos = s->win_start + s->win_rel;
+        if (pos > limit)
+            break;
+
+        if (s->due_here == WALK_NONE) {
+            if (pos >= 5u)
+                sieve_record_discovered_prime(s, pos);
+            ++count;
+            s->win_rel += 1u;
+            s->focus_ref = WIDE_NONE;
+        } else {
+            sieve_consume_strike_leaf(s);
         }
-
-        uint32_t count_here = 0;
-        uint32_t wid = due;
-        while (wid != WALK_NONE) {
-            uint32_t nxt = s->hot[wid].next_walk;
-            WalkCold *c = &s->cold[s->hot[wid].cold_id];
-            if (count_here > 0 || wheel_kind(&s->dag, cur) != WHEEL_OPEN)
-                ++s->wasted_hits;
-            ++count_here;
-            ++s->deferred_strikes;
-
-            SIEVE_HOOK_STRIKE(s, c->prime, strike_pos,
-                              wheel_kind(&s->dag, cur) == WHEEL_OPEN ? 1u : 0u, 1u);
-
-            uint64_t delta = sieve_walk_next_delta(s, c);
-            uint64_t step = walk_scale_even_delta(c, delta);
-            uint64_t ord = step - 1u;
-
-            /* Climb up Zipper stack ONLY to the Lowest Common Ancestor (LCA) */
-            bool parked = false;
-            uint32_t d = s->depth;
-            while (d > 0) {
-                --d;
-                ++s->lca_climb_steps;
-                ZipFrame *f = &s->stack[d];
-                if (f->in_right == 0) {
-                    if (ord < f->right_extent) {
-                        s->hot[wid].ordinary = ord;
-                        s->hot[wid].next_walk = f->right_waiters;
-                        f->right_waiters = wid;
-                        parked = true;
-                        break;
-                    }
-                    ord -= f->right_extent;
-                }
-            }
-            if (!parked) {
-                s->hot[wid].ordinary = ord;
-                s->hot[wid].next_walk = s->overflow_waiters;
-                s->overflow_waiters = wid;
-            }
-            wid = nxt;
-        }
-
-        s->cursor_pos = strike_pos + 1u;
-        sieve_pop_to_next_sibling(s);
     }
 
-    return 0;
+    if (tel_out)
+        zipper_sieve_telemetry(s, tel_out);
+    zipper_sieve_close(s);
+    return count;
 }
 
 void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out)
 {
-    size_t mem = sizeof(*s) + wheel_dag_memory_bytes(&s->dag);
+    size_t mem = sizeof(*s) + wheel_dag_memory_bytes(&s->dag) +
+                 wide_dag_memory_bytes(&s->wdag);
     size_t wc = s->walk_cap;
     mem += wc << 4;
 #if defined(__clang__) || defined(__GNUC__)
@@ -950,14 +1065,15 @@ void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out)
         mem += (size_t)s->chunks->chunk_cap << 5;
     }
     *out = (ZipperTelemetry){
-        .splits = s->splits,
+        .wide_cmps = s->wide_cmps,
         .wasted_hits = s->wasted_hits,
-        .lca_climb_steps = s->lca_climb_steps,
+        .lca_probes = s->lca_probes,
         .deferred_strikes = s->deferred_strikes,
-        .gap_subtree_skips = s->gap_subtree_skips,
+        .subtree_skips = s->subtree_skips,
         .palindromic_strikes = s->palindromic_strikes,
         .dag_nodes_created = s->dag.nodes_created,
-        .dag_hash_dedups = s->dag.hash_dedups,
+        .wide_nodes_created = s->wdag.nodes_created,
+        .max_base_prime = s->base_prime,
         .peak_memory_bytes = mem
     };
 }
@@ -972,12 +1088,13 @@ void zipper_sieve_close(ZipperSieve *s)
     free(s->cold);
     free(s->dormant);
     chunk_bank_destroy(s->chunks);
+    wide_dag_destroy(&s->wdag);
     wheel_dag_destroy(&s->dag);
     free(s);
 }
 
 /* =========================================================================
-   2. Single-Cursor Stage-Capped Lazy Wheel Builder (ZipperWheelBuilder)
+   Canonical Stage-Capped Binary Lazy Wheel Builder (for Eager Oracle Suite)
    ========================================================================= */
 
 static uint32_t wb_get_stage_wheel(ZipperWheelBuilder *wb, uint32_t prime)
@@ -986,7 +1103,6 @@ static uint32_t wb_get_stage_wheel(ZipperWheelBuilder *wb, uint32_t prime)
         if (wb->stage_primes[i] == prime)
             return wb->stage_wheels[i];
     }
-    /* Lazily construct predecessor wheel W_{prime} using a nested lazy Zipper! */
     ZipperWheelBuilder sub;
     if (!zipper_wheel_builder_init(&sub, wb->dag, prime, NULL))
         abort();
@@ -1057,7 +1173,6 @@ static void wb_finish_leaf(ZipperWheelBuilder *wb, uint32_t built_leaf)
         built = wheel_dag_concat(dag, f->built_left, built);
         --wb->depth;
     }
-    /* Completed current root! */
     wb->focus_ref = REF_NONE;
     wb->due_here = WALK_NONE;
     wb->focus_consumed = 0;
@@ -1114,19 +1229,13 @@ static void wb_park_walk_lca(ZipperWheelBuilder *wb, uint32_t wid, uint64_t ord)
             ord -= f->right_extent;
         }
     }
-    /* Past current period extent -> walk retires at period boundary */
 }
 
 static void wb_advance_walk(ZipperWheelBuilder *wb, uint32_t wid)
 {
     WalkCold *c = &wb->cold[wb->hot[wid].cold_id];
     uint32_t src_wheel = c->ver_idx;
-    bool wrapped_period = (c->mdepth == 0);
     uint64_t delta = periodic_next_delta(wb->dag, src_wheel, c, true);
-    if (wb->bug_off_by_one_wrap && wrapped_period) {
-        /* Fault Control A: inject +1 off-by-one multiplier phase on wrap! */
-        delta += 1u;
-    }
     uint64_t step = walk_scale_even_delta(c, delta);
     wb_park_walk_lca(wb, wid, step - 1u);
 }
@@ -1146,9 +1255,6 @@ static void wb_wrap_prime_stage(ZipperWheelBuilder *wb, uint32_t p)
     wb->completed_wheel_ref = REF_NONE;
     wb->current_period_root = repeat_root;
 
-    /* Reposition foreground Zipper down repeat_root to index p:
-       On [0, p - 1], W_{prev} and W_p are 100% identical ([0, 1, GAP(p - 2)]),
-       and all right siblings past p stay 100% unforced! */
     wb->depth = 0;
     wb->due_here = WALK_NONE;
     uint32_t cur = repeat_root;
@@ -1183,7 +1289,7 @@ static void wb_wrap_prime_stage(ZipperWheelBuilder *wb, uint32_t p)
             cur = r;
         }
     }
-    /* cur is WHEEL_OPEN at index p! Schedule p's walk at p^2: */
+
     if (wb->walk_count >= wb->walk_cap) {
         uint32_t ncap = wb->walk_cap ? (wb->walk_cap << 1) : 16u;
         wb->hot = realloc(wb->hot, (size_t)ncap << 4);
@@ -1204,7 +1310,6 @@ static void wb_wrap_prime_stage(ZipperWheelBuilder *wb, uint32_t p)
     wb->hot[wid] = (WalkHot){ .ordinary = first_ord, .next_walk = WALK_NONE, .cold_id = wid };
     wb_park_walk_lca(wb, wid, first_ord);
 
-    /* Close index p (p * 1 = p) and advance cursor to p + 1! */
     wb->cursor_pos = (uint64_t)p + 1u;
     wb_finish_leaf(wb, wheel_dag_gap(dag, 1));
 }
@@ -1245,7 +1350,6 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
     WheelDag *dag = wb->dag;
     while (wb->cursor_pos <= inclusive_pos) {
         if (wb->focus_ref == REF_NONE) {
-            /* Extend beyond current period via balanced doubling (depth <= log2(pos)) */
             uint32_t w_base = wb->current_period_root != REF_NONE
                                   ? wb->current_period_root
                                   : wb_get_stage_wheel(wb, wb->active_prime);
@@ -1269,7 +1373,6 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
             uint64_t want = (inclusive_pos + 1u) - wb->cursor_pos;
             uint64_t step = rem < want ? rem : want;
 
-            /* Check if a fault-injected walk in due_here fires inside this GAP! */
             if (wb->due_here != WALK_NONE) {
                 uint64_t min_ord = wb->hot[wb->due_here].ordinary;
                 if (min_ord == 0) {
@@ -1299,7 +1402,6 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
             continue;
         }
 
-        /* WHEEL_OPEN (extent 1) */
         if (wb->due_here != WALK_NONE) {
             uint32_t wid = wb->due_here;
             wb->due_here = wb->hot[wid].next_walk;
@@ -1311,7 +1413,6 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
 #endif
             wb_advance_walk(wb, wid);
 
-            /* Any duplicate due walk on same leaf counts as wasted hit */
             while (wb->due_here != WALK_NONE) {
                 uint32_t dup = wb->due_here;
                 wb->due_here = wb->hot[dup].next_walk;
@@ -1323,7 +1424,6 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
             continue;
         }
 
-        /* Un-struck WHEEL_OPEN */
         uint64_t pos = wb->cursor_pos;
         if (pos >= 2u && pos <= wb->max_stage_prime) {
             SIEVE_HOOK_DISCOVER(wb, pos,
@@ -1341,8 +1441,6 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
 
 uint32_t zipper_wheel_finish_period(ZipperWheelBuilder *wb)
 {
-    /* Ensure all primes <= max_stage_prime have been discovered and wrapped,
-       then advance to period_extent - 1! */
     if (wb->cursor_pos <= wb->max_stage_prime)
         zipper_wheel_step_to(wb, wb->max_stage_prime);
     if (wb->period_extent > 0 && wb->cursor_pos < wb->period_extent)
@@ -1364,7 +1462,9 @@ void zipper_wheel_builder_destroy(ZipperWheelBuilder *wb)
     memset(wb, 0, sizeof(*wb));
 }
 
-#include "sieve.h"
+/* =========================================================================
+   Public sieve.h Iterator Wrapper
+   ========================================================================= */
 
 struct sieve {
     ZipperSieve *inner;

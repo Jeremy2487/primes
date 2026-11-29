@@ -3,19 +3,22 @@
 
 #include "sieve_hooks.h"
 #include "wheel_dag.h"
+#include "wide_dag.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 /* =========================================================================
-   1. Pure Persistent Zipper Wheel Sieve (ZipperSieve)
-      - 16-byte L1-resident WalkHot intrusive LCA-climbing routing records
-      - 32-byte ZipFrame Huet Zipper stack with inline right_extent cache
-      - 512-byte WalkCold Multiplier-Zipper over persistent W_{<p} chunks
-        (Square-Root Chunk Freeze Lemma: 0 wasted hits, 100% streaming)
-      - Palindromic half-wheel (H_p + EDGE_MIRROR) lazy epoch promotion
-      - Zero coordinate arrays, zero heaps, zero mul/madd/div/rem opcodes
+   POC2: Wide 16-ary Parallel-Comparator + Exponential-Finger-LCA +
+         Dynamic Growing Palindromic-Wheel Zipper Sieve
+   - 16-byte L1-resident WalkHot intrusive slot-parked routing records
+   - 128-byte ZipFrame16 Huet Zipper stack with monotone sub_end spans
+     for O(log log p) Exponential Finger LCA search + 16 slot_waiters[]
+   - Branchless 16-lane ARM NEON parallel child-slot resolution (0 sibling
+     re-scans, 0 integer-coordinate arrays, 0 heaps, 0 mul/madd/div/rem)
+   - Dynamic palindromic wheel promotion through W_19 (9,699,690) and beyond
+   - O(1) strike-free subtree skipping in zipper_sieve_count() via node_opens
    ========================================================================= */
 
 #define WALK_NONE UINT32_MAX
@@ -47,12 +50,12 @@ typedef struct {
     uint32_t ver_idx;
     uint32_t step_ext_cap;
     MZipFrame mstack[40];
-    uint64_t step_inline[19]; /* step_inline[k] = 2 * k * prime for k = 0..18 */
+    uint64_t step_inline[19];
 } WalkCold;
 
 _Static_assert(sizeof(WalkCold) == 512, "WalkCold must be 512 bytes (power of 2)");
 
-/* 32-byte foreground Huet Zipper stack frame (indexed via depth << 5) */
+/* 32-byte binary Huet Zipper frame (used by canonical ZipperWheelBuilder) */
 typedef struct {
     uint64_t right_extent;
     uint64_t start_pos;
@@ -64,7 +67,21 @@ typedef struct {
 
 _Static_assert(sizeof(ZipFrame) == 32, "ZipFrame must be 32 bytes (power of 2)");
 
-/* 16-byte dormant prime entry (for unbounded/streaming activation at p^2) */
+/* 128-byte Wide 16-ary Huet Zipper frame (indexed via depth << 7) */
+typedef struct {
+    uint64_t sub_start;
+    uint64_t sub_end;
+    uint32_t node_id;
+    uint32_t cur_slot;
+    uint32_t arity;
+    uint32_t waiter_mask;
+    uint32_t slot_waiters[16];
+    uint8_t pad[32];
+} ZipFrame16;
+
+_Static_assert(sizeof(ZipFrame16) == 128, "ZipFrame16 must be 128 bytes (power of 2)");
+
+/* 16-byte dormant prime entry */
 typedef struct {
     uint64_t prime;
     uint64_t square;
@@ -73,14 +90,15 @@ typedef struct {
 _Static_assert(sizeof(DormantPrime) == 16, "DormantPrime must be 16 bytes (power of 2)");
 
 typedef struct {
-    uint64_t splits;
-    uint64_t wasted_hits;
-    uint64_t lca_climb_steps;
-    uint64_t deferred_strikes;
-    uint64_t gap_subtree_skips;
+    uint64_t wide_cmps;         /* 16-way parallel comparator evaluations */
+    uint64_t wasted_hits;       /* Duplicate or closed-leaf hits (always 0) */
+    uint64_t lca_probes;        /* Exponential finger search probes */
+    uint64_t deferred_strikes;  /* Unique-SPF composite strikes */
+    uint64_t subtree_skips;     /* Strike-free GAP / WideNode16 skips */
     uint64_t palindromic_strikes;
     uint64_t dag_nodes_created;
-    uint64_t dag_hash_dedups;
+    uint64_t wide_nodes_created;
+    uint32_t max_base_prime;
     size_t peak_memory_bytes;
 } ZipperTelemetry;
 
@@ -88,23 +106,26 @@ typedef struct ZipperChunkBank ZipperChunkBank;
 
 typedef struct {
     WheelDag dag;
+    WideDag wdag;
     ZipperChunkBank *chunks;
 
-    /* Completed primorial wheel & half-wheel for palindromic promotion */
+    /* Completed primorial wheel & half-wheel for dynamic palindromic promotion */
     uint32_t base_wheel_ref;
     uint32_t base_half_ref;
+    uint32_t wide_base_ref;
     uint64_t base_period;
     uint32_t base_prime;
     uint32_t epoch_stage;
 
-    /* Foreground Huet Zipper state */
-    ZipFrame stack[64];
-    uint32_t depth;
-    uint32_t focus_ref;
-    uint32_t due_here;
+    /* Foreground Wide 16-ary Huet Zipper state */
+    ZipFrame16 wstack[16];
+    uint32_t wdepth;
+    uint32_t focus_ref;      /* Current leaf WideRef (OPEN or GAP) */
+    uint32_t due_here;       /* WalkHot due at current leaf */
     uint32_t overflow_waiters;
-    uint64_t cursor_pos;
-    uint64_t window_end;
+    uint64_t win_start;      /* Integer start of current window */
+    uint64_t win_rel;        /* Relative offset inside current window */
+    uint64_t win_ext;        /* Total span of current window */
     uint64_t max_limit_hint;
     uint64_t sqrt_limit_hint;
     bool reported_two;
@@ -116,18 +137,18 @@ typedef struct {
     uint32_t walk_count;
     uint32_t walk_cap;
 
-    /* Dormant prime FIFO (for primes >17 whose p^2 hasn't entered window yet) */
+    /* Dormant prime FIFO */
     DormantPrime *dormant;
     uint32_t dormant_count;
     uint32_t dormant_head;
     uint32_t dormant_cap;
 
     /* Telemetry */
-    uint64_t splits;
+    uint64_t wide_cmps;
     uint64_t wasted_hits;
-    uint64_t lca_climb_steps;
+    uint64_t lca_probes;
     uint64_t deferred_strikes;
-    uint64_t gap_subtree_skips;
+    uint64_t subtree_skips;
     uint64_t palindromic_strikes;
 
     SIEVE_HOOK_FIELD
@@ -135,17 +156,17 @@ typedef struct {
 
 ZipperSieve *zipper_sieve_open(uint64_t max_limit_hint, const SieveHooks *hooks);
 int zipper_sieve_next(ZipperSieve *s, uint64_t limit, uint64_t *prime_out);
+/* Pure sublinear subtree-skipping prime counter: skips entire strike-free
+   WideNode16 subtrees in O(1) via node_opens once past sqrt(limit)! */
+uint64_t zipper_sieve_count(uint64_t limit, ZipperTelemetry *tel_out);
 void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out);
 void zipper_sieve_close(ZipperSieve *s);
 
-/* Build full W_p (and H_p) via 50%-strike Dihedral Palindromic Involution */
 uint32_t zipper_build_palindromic_wheel(WheelDag *dag, uint32_t max_prime,
                                         uint64_t *strikes_out);
 
 /* =========================================================================
-   2. Single-Cursor Stage-Capped Lazy Wheel Builder (ZipperWheelBuilder)
-      Used for exact canonical Root-ID isomorphism against eager_wheel(p),
-      step-by-step prefix-to-cursor verification, and fault-injection hooks.
+   Canonical Stage-Capped Binary Lazy Wheel Builder (for Eager Oracle Suite)
    ========================================================================= */
 
 typedef struct {
@@ -156,8 +177,8 @@ typedef struct {
     uint32_t current_period_root;
     uint32_t completed_wheel_ref;
     uint64_t period_extent;
-    uint64_t cursor_pos;     /* Next unconsumed integer index (0, 1, 2, ...) */
-    uint64_t focus_consumed; /* Consumed cells inside current GAP focus */
+    uint64_t cursor_pos;
+    uint64_t focus_consumed;
 
     ZipFrame stack[64];
     uint32_t depth;
@@ -169,12 +190,10 @@ typedef struct {
     uint32_t walk_count;
     uint32_t walk_cap;
 
-    /* Persistent completed stage wheels W_2, W_3, ..., W_{<p} */
     uint32_t stage_primes[64];
     uint32_t stage_wheels[64];
     uint32_t stage_count;
 
-    /* Negative-control fault injection switches (all false in normal operation) */
     bool bug_off_by_one_wrap;
     bool bug_wrong_source_wheel;
 
@@ -186,8 +205,6 @@ typedef struct {
 
 bool zipper_wheel_builder_init(ZipperWheelBuilder *wb, WheelDag *shared_dag,
                                uint32_t max_stage_prime, const SieveHooks *hooks);
-/* Advances the single foreground Zipper cursor so indices [0 .. inclusive_pos]
-   have all been visited and updated lazily up to inclusive_pos. */
 bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos);
 uint32_t zipper_wheel_finish_period(ZipperWheelBuilder *wb);
 void zipper_wheel_builder_destroy(ZipperWheelBuilder *wb);

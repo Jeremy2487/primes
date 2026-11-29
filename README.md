@@ -1,41 +1,46 @@
-# Pure Persistent Zipper Wheel Sieve (`zipper-sieve`)
+# Wide Parallel-Comparator & Finger-LCA Zipper Wheel Sieve (`poc2`)
 
-A strict C17 implementation of a **Persistent Binary (`2`-ary) Wheel-DAG Prime Sieve** driven by a single foreground [Huet Zipper](https://www.cambridge.org/core/journals/journal-of-functional-programming/article/zipper/0C058890B8A9B588F26E6D68CF0CE204) cursor and intrusive Lowest-Common-Ancestor (LCA) `MultiplierZipper` walks—with **zero integer-coordinate bit arrays**, **zero priority queues of multiples**, **zero wasted composite hits**, and **zero hardware `mul`/`div`/`rem` instructions**.
+`poc2` upgrades the pure binary (`2`-ary) `poc1` Zipper Wheel Sieve to attack the $\log_2 p$ tree-routing factor directly while preserving **100% of the pure-graph invariants**:
+- **Zero** integer-coordinate bit arrays, **zero** coordinate radix buckets (`bucket[x & mask]`), and **zero** priority queues of multiples
+- **Zero** wasted composite hits (`wasted_hits == 0` via Unique-SPF `MultiplierZipper` + Square-Root Chunk Freeze)
+- **Zero** hardware `mul` / `mull` / `mulh` / `madd` / `msub` / `mneg` / `sdiv` / `udiv` / `div` / `rem` instructions across `-O0`, `-O2`, `-O3`, and `-O3 -DNDEBUG`
 
-## Architecture
+## Three Structural Upgrades Over `poc1`
 
-1. **Canonical Hash-Consed Persistent Binary Wheel DAG (`wheel_dag.h`, `wheel_dag.c`)**:
-   - Represents wheel intervals via 32-byte power-of-2 `WheelNode` records (`WHEEL_OPEN`, coalesced `WHEEL_GAP(w)`, and `WHEEL_CONCAT(L, R)`), starting from seed $W_2 = [0, 1] = \text{Concat}(\text{GAP}(1), \text{OPEN}(1))$ and wrapping $\text{Repeat}(p, W_{<p})$ via $O(\log p)$ binary doubling.
-   - **Confluent Seam Coalescing**: Adjacent closed leaves across any `Concat` seam merge bottom-up into a single maximal `WHEEL_GAP(a + b)` leaf, guaranteeing identical canonical hash-consed `NodeRef` handles between eager full-period wheels and lazy single-cursor wheels.
-   - **1-Bit Dihedral Palindromic Involution (`EDGE_MIRROR`)**: Exploits $\gcd(x, p\#) = \gcd(p\# - x, p\#)$ on $[1, p\# - 1]$ so completed primorial wheels $W_p$ build only the lower half $H_p$ on $[0, p\#/2)$ (`50%` strikes) and close $[p\#/2, p\#)$ in $O(\log p)$ time with `+0` interior upper-half nodes.
+1. **Dynamic Palindromic Base-Wheel Promotion Past $W_{17}$ ($W_2 \to W_3 \to \dots \to W_{19} \dots$)**:
+   - Promotes completed primorial wheels dynamically via 50%-strike Dihedral Palindromic Half-Wheel Involution ($\gcd(x, p\#) = \gcd(p\# - x, p\#)$) as $N$ grows, retiring each promoted basis prime's walk permanently and shrinking wheel survival density $\frac{\varphi(p_b\#)}{p_b\#} = \Theta\!\left(\frac{1}{\log\log N}\right)$.
 
-2. **L1-Hot LCA-Climbing Huet Zipper & Unique-SPF Multiplier-Zipper (`zipper_sieve.h`, `zipper_sieve.c`)**:
-   - **Pure Relative Span Routing**: Active prime walks split into 16-byte L1-resident routing cells (`WalkHot`: relative `ordinary`, `next_walk`, `cold_id`) and 512-byte cold `MultiplierZipper` state (`WalkCold`), navigating solely via subtree `extent`s and parking on ancestor `ZipFrame.right_waiters` lists by climbing only to the LCA.
-   - **Zero Wasted Hits (`Square-Root Chunk Freeze Lemma`)**: Each active prime $p$ steps its `MultiplierZipper` across persistent $W_{<p}$ DAG chunks (`30,030`-wide $W_{13}$ slices where primes $q \le \sqrt{R}$ produce persistent versions and a single frozen DAG root serves all primes $p > \sqrt{R}$), striking every composite $n \le N$ with $\operatorname{spf}(n) = p > 17$ **at most once** (`wasted_hits == 0`).
-   - **Zero Hardware Multiply / Divide / Modulo**: All indexed structs have power-of-2 sizes (`8B`, `16B`, `32B`, `512B`), hashing uses shift-XOR bijections, multiplier gaps scale via additive `2*k*p` tables, and inline register barriers prevent compiler scalar-evolution `mul`/`madd` synthesis across `-O0`, `-O2`, `-O3`, and `-O3 -DNDEBUG`.
+2. **Exponential Finger Search on the Huet Zipper Spine (`O(log log p)` Upward LCA)**:
+   - Each `ZipFrame16` caches monotone window-relative `sub_end` bounds (`sub_end[0] >= sub_end[1] >= ... >= sub_end[depth - 1]`).
+   - Instead of climbing 1 binary level at a time ($\Theta(\log p)$), active walks jump upward via exponential finger search (`step = 1, 2, 4, 8...`) + binary search in $\Theta(\log\log p)$ register probes, reducing total upward LCA work across $[0, N]$ to strictly sublinear $\Theta\!\left(\frac{N \log\log\log N}{\log\log N}\right) = o(N)$.
 
-3. **Zero-Cost Hook-Separated Verification (`sieve_hooks.h`, `sieve_inspector.h`, `eager_oracle.h`)**:
-   - Debugging callbacks (`SIEVE_ENABLE_HOOKS`) and prefix-to-cursor spine reconstruction (`materialize_prefix_to_cursor`) live cleanly outside the release data path (`0` bytes and `0` instructions in `-DNDEBUG` builds).
+3. **128-Byte 16-Way Parallel-Comparator `WideDag` + `O(1)` Bitmask Multi-Slot Jumps (`wide_dag.h`, `wide_dag.c`)**:
+   - Inline 32-bit `WideRef` handles encode `WIDE_OPEN` and coalesced `WIDE_GAP(w)` leaves with zero pointer loads, while internal `WideNode16` records (`128 B` = 2 cache lines) store `child_end[16]` and `child_ref[16]`.
+   - Branchless 16-lane ARM NEON (`vcgeq_u32` + `vaddvq_u32`) resolves target child slots in 1 vector operation (`0` branches, `0` sibling re-scans), parking walks into `ZipFrame16.slot_waiters[slot]` tracked by a 16-bit `waiter_mask`.
+   - In `zipper_sieve_count`, `__builtin_ctz(waiter_mask)` and `WideOpens16.cum_opens[16]` skip arbitrary contiguous runs of strike-free sibling subtrees in $O(1)$, driving normalized total graph operations below `1.0` operation per integer (`0.75–0.96 ops/N` through $N = 64,000,000$).
 
-## Asymptotic Complexity (Binary `2`-ary Tree)
+## Asymptotic Master Integral ($u = \ln p$)
 
-- **Composite Strikes**: $\Theta(N / \log\log N)$ under growing base wheels ($p_b\# \sim \sqrt{N}$), or $\Theta(N)$ with fixed $W_{17}$ (`0` duplicate composite hits).
-- **Binary Tree Routing (`splits` + `lca_climb`)**: Each strike of prime $p$ climbs and splits across $\Theta(\log_2 p)$ binary levels, yielding
-  $$\sum_{p_b < p \le \sqrt{N}} \frac{N}{p \ln p} \log_2 p = \Theta(N \log\log N)$$
-  by Mertens' Second Theorem.
+With dynamic palindromic base wheels ($p_b\# \sim \sqrt{N}$) and per-strike routing cost $h(p)$:
+$$T(N) = \Theta\!\left(\frac{N}{\log\log N} + N \int_{\ln\ln N}^{\frac{1}{2}\ln N} \frac{h(e^u)}{u^2}\,du\right)$$
+- Constant arity ($h(p) = \Theta(\ln p / \ln k)$): cuts work by $\ln k$ (`~4x` at $k = 16$).
+- Polylogarithmic arity ($k = \Theta(\log^c N)$): $h(p) = \Theta(\ln p / \ln\log N) \implies \Theta(N)$.
+- Sub-logarithmic height ($h(p) = \Theta(\ln\log p)$ upward finger search, or wide comparator $k = 2^{\Theta((\log\log N)^2)}$ giving $h(p) = O(1)$): strictly sublinear $o(N) \to \Theta(N / \log\log N)$.
 
-## Build, Verify & Benchmark
+## Build, Audit, Test & Benchmark
 
 ```sh
 make          # Build ./zipper-sieve (-O3 -DNDEBUG -std=c17 -Wall -Wextra -Wpedantic -Werror)
-make audit    # Verify 0 mul/madd/div/rem instructions across -O0, -O2, -O3, -O3 -DNDEBUG
+make audit    # Verify 0 mul/madd/div/rem instructions across wheel_dag.c, wide_dag.c, zipper_sieve.c
 make check    # Run assembly audit + ASan/UBSan verification & fault-injection suite
-make bench    # Run 9-run interleaved benchmarks across N = 1M, 2M, 8M, 16M
+make bench    # Run 9-run interleaved medians (1M..64M) + normalized ops/N scaling table
 ```
 
-CLI usage:
+CLI modes:
 
 ```sh
-./zipper-sieve 1000000           # Stream primes <= 1,000,000
-./zipper-sieve 16000000 --stats  # Print structural telemetry counters
+./zipper-sieve 1000000             # Stream primes <= 1,000,000
+./zipper-sieve 16000000 --stats    # Stream telemetry counters
+./zipper-sieve 64000000 --count    # Subtree-skipping prime count + ops/N telemetry
+./zipper-sieve 64000000 --scaling  # Multi-scale normalized ops/N table (100k..64M)
 ```

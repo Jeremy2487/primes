@@ -246,12 +246,21 @@ int main(void)
         zipper_sieve_telemetry(sa, &tel);
         if (cnt != ref_cnt || h != ref_hash || tel.wasted_hits != 0)
             return 1;
-        printf("  PASS All-at-once (N=2,000,000): pi=%llu, hash=0x%016llx, splits=%llu, "
-               "wasted_hits=%llu, peak=%.2f MiB\n",
+        printf("  PASS All-at-once (N=2,000,000): pi=%llu, hash=0x%016llx, wide_cmps=%llu, "
+               "lca_probes=%llu, wasted_hits=%llu, peak=%.2f MiB\n",
                (unsigned long long)cnt, (unsigned long long)h,
-               (unsigned long long)tel.splits, (unsigned long long)tel.wasted_hits,
+               (unsigned long long)tel.wide_cmps, (unsigned long long)tel.lca_probes,
+               (unsigned long long)tel.wasted_hits,
                (double)tel.peak_memory_bytes / (1024.0 * 1024.0));
         zipper_sieve_close(sa);
+
+        ZipperTelemetry tel_c;
+        uint64_t cnt_fast = zipper_sieve_count(limit, &tel_c);
+        if (cnt_fast != ref_cnt || tel_c.wasted_hits != 0)
+            return 1;
+        printf("  PASS Subtree-Skipping Counter (N=2,000,000): pi=%llu, skips=%llu, wasted_hits=%llu\n",
+               (unsigned long long)cnt_fast, (unsigned long long)tel_c.subtree_skips,
+               (unsigned long long)tel_c.wasted_hits);
 
         const uint64_t step1_lim = UINT64_C(500000);
         ZipperSieve *s1 = zipper_sieve_open(0, NULL);
