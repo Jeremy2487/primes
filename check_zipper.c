@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "eager_oracle.h"
+#include "sieve.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -237,8 +238,12 @@ int main(void)
         ZipperSieve *sa = zipper_sieve_open(limit, NULL);
         uint64_t p = 0, cnt = 0, h = 0;
         while (zipper_sieve_next(sa, limit, &p) == 1) {
-            if (cnt >= ref_cnt || p != ref_primes[cnt])
+            if (cnt >= ref_cnt || p != ref_primes[cnt]) {
+                fprintf(stderr, "FAIL: streaming mismatch at idx=%llu (got %llu, expected %llu)\n",
+                        (unsigned long long)cnt, (unsigned long long)p,
+                        (unsigned long long)(cnt < ref_cnt ? ref_primes[cnt] : 0));
                 return 1;
+            }
             ++cnt;
             h = (h ^ p) * UINT64_C(1099511628211);
         }
@@ -256,10 +261,15 @@ int main(void)
 
         ZipperTelemetry tel_c;
         uint64_t cnt_fast = zipper_sieve_count(limit, &tel_c);
-        if (cnt_fast != ref_cnt || tel_c.wasted_hits != 0)
+        if (cnt_fast != ref_cnt || tel_c.wasted_hits != 0) {
+            fprintf(stderr, "FAIL: count mismatch (got %llu vs %llu, wasted=%llu)\n",
+                    (unsigned long long)cnt_fast, (unsigned long long)ref_cnt,
+                    (unsigned long long)tel_c.wasted_hits);
             return 1;
-        printf("  PASS Subtree-Skipping Counter (N=2,000,000): pi=%llu, skips=%llu, wasted_hits=%llu\n",
-               (unsigned long long)cnt_fast, (unsigned long long)tel_c.subtree_skips,
+        }
+        printf("  PASS Subtree-Skipping Counter (N=2,000,000, %uT): pi=%llu, skips=%llu, wasted_hits=%llu\n",
+               tel_c.threads_used, (unsigned long long)cnt_fast,
+               (unsigned long long)tel_c.subtree_skips,
                (unsigned long long)tel_c.wasted_hits);
 
         const uint64_t step1_lim = UINT64_C(500000);
@@ -297,9 +307,41 @@ int main(void)
         zipper_sieve_telemetry(s7, &tel7);
         if (c7 != ref_cnt || h7 != ref_hash || tel7.wasted_hits != 0)
             return 1;
-        printf("  PASS Unbounded Step-by-7 (N=2,000,000): pi=%llu, wasted_hits=%llu\n",
+        printf("  PASS Unbounded Step-by-7 (N=2,000,000): pi=%llu, wasted_hits=%llu\n\n",
                (unsigned long long)c7, (unsigned long long)tel7.wasted_hits);
         zipper_sieve_close(s7);
+
+        printf("=== 5. POC3 Parallel Slab Iterator & Multi-Thread Exactness Audit ===\n");
+        sieve *pub_it = NULL;
+        if (sieve_create(limit, &pub_it) != SIEVE_OK)
+            return 1;
+        uint64_t pub_cnt = 0, pub_hash = 0;
+        while (sieve_next(pub_it, &p) == SIEVE_OK) {
+            if (pub_cnt >= ref_cnt || p != ref_primes[pub_cnt])
+                return 1;
+            ++pub_cnt;
+            pub_hash = (pub_hash ^ p) * UINT64_C(1099511628211);
+        }
+        sieve_destroy(pub_it);
+        if (pub_cnt != ref_cnt || pub_hash != ref_hash)
+            return 1;
+
+        static const uint32_t kThreadSweep[5] = { 1u, 2u, 4u, 8u, 14u };
+        ZipperTelemetry t_base = {0};
+        for (size_t ti = 0; ti < 5u; ++ti) {
+            ZipperTelemetry tt;
+            uint64_t c_par = zipper_sieve_count_parallel(UINT64_C(8000000), kThreadSweep[ti], &tt);
+            if (c_par != UINT64_C(539777) || tt.wasted_hits != 0u)
+                return 1;
+            if (ti == 0)
+                t_base = tt;
+            else if (tt.deferred_strikes != t_base.deferred_strikes)
+                return 1;
+        }
+        printf("  PASS Public Parallel Slab Iterator (N=2,000,000) & 1/2/4/8/14-Thread Sweep "
+               "(N=8,000,000, strikes=%llu identical across all thread counts, wasted_hits=0)\n",
+               (unsigned long long)t_base.deferred_strikes);
+
         free(ref_primes);
     }
 

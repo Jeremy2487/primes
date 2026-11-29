@@ -3,6 +3,7 @@ BUILD ?= build
 CFLAGS ?= -O3
 STRICT = -std=c17 -Wall -Wextra -Wpedantic -Werror
 SAN = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+LDFLAGS += -pthread
 
 CORE_SRCS = wheel_dag.c wide_dag.c zipper_sieve.c
 CORE_HDRS = sieve.h sieve_hooks.h wheel_dag.h wide_dag.h zipper_sieve.h
@@ -44,7 +45,7 @@ bench: bench_sieve zipper-sieve
 	./bench_sieve 8000000
 	./bench_sieve 16000000
 	./bench_sieve 64000000
-	./zipper-sieve 64000000 --scaling
+	./zipper-sieve 100000000 --scaling
 
 clean:
 	$(RM) -r "$(BUILD)" zipper-sieve bench_sieve

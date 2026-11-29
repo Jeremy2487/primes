@@ -14,14 +14,14 @@
 typedef struct {
     const WheelDag *dag;
     uint32_t w_prev;
-    WalkCold cold;
+    WalkColdBin cold;
     bool at_unit_strike;
 } EagerStrikeCtx;
 
 static inline uint64_t eager_step_cb(void *vctx)
 {
     EagerStrikeCtx *ctx = vctx;
-    WalkCold *c = &ctx->cold;
+    WalkColdBin *c = &ctx->cold;
     if (ctx->at_unit_strike) {
         ctx->at_unit_strike = false;
         return wheel_shift_add_mul(c->prime, c->prime - 1u) - 1u;

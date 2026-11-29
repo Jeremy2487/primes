@@ -10,20 +10,20 @@
 #include <stdint.h>
 
 /* =========================================================================
-   POC2: Wide 16-ary Parallel-Comparator + Exponential-Finger-LCA +
-         Dynamic Growing Palindromic-Wheel Zipper Sieve
-   - 16-byte L1-resident WalkHot intrusive slot-parked routing records
-   - 128-byte ZipFrame16 Huet Zipper stack with monotone sub_end spans
-     for O(log log p) Exponential Finger LCA search + 16 slot_waiters[]
-   - Branchless 16-lane ARM NEON parallel child-slot resolution (0 sibling
-     re-scans, 0 integer-coordinate arrays, 0 heaps, 0 mul/madd/div/rem)
-   - Dynamic palindromic wheel promotion through W_19 (9,699,690) and beyond
-   - O(1) strike-free subtree skipping in zipper_sieve_count() via node_opens
+   POC3: Adaptive 256-Way Super-Node + Finger-LCA + SpokeChunkBank +
+         Lock-Free Multi-Core Subtree Zipper Sieve
+   - WideSuper256 (16x16 uint16_t NEON) coalesced spoke leaf-parent frames
+     with 256-bit waiter_mask[4] + O(1) __builtin_ctzll multi-spoke jumps
+   - Intra-Super256 O(1) fast-path + O(log log p) Exponential Finger LCA
+   - SpokeChunkBank 16-ary persistent COW multiplier DAG (256B WalkCold,
+     P_max(c) reader-horizon pruning, 0 wasted hits)
+   - Lock-free parallel subtree evaluation across Apple Silicon / POSIX cores
+   - 0 coordinate bit-arrays, 0 radix buckets, 0 heaps, 0 mul/madd/div/rem
    ========================================================================= */
 
 #define WALK_NONE UINT32_MAX
 
-/* 16-byte hot routing node (4 per 64-byte cache line, indexed via id << 4) */
+/* 16-byte hot routing node (4 per 64B cache line, indexed via id << 4) */
 typedef struct {
     uint64_t ordinary;
     uint32_t next_walk;
@@ -32,7 +32,32 @@ typedef struct {
 
 _Static_assert(sizeof(WalkHot) == 16, "WalkHot must be 16 bytes (power of 2)");
 
-/* 8-byte Multiplier-Zipper stack frame (indexed via depth << 3) */
+/* 256-byte cold Multiplier-Zipper state for SpokeChunkBank / Periodic wheels
+   (indexed via id << 8, 2x smaller than poc2, L1/L2 cache resident!) */
+typedef struct {
+    const uint16_t *cur_offs;    /*  8 B: active MLeaf16->off[] pointer */
+    const uint8_t *per_hgaps;    /*  8 B: periodic spoke half-gaps (for p <= 13) */
+    uint64_t prime;              /*  8 B */
+    uint64_t two_prime;          /*  8 B */
+    uint64_t *step_ext;          /*  8 B: overflow table if hgap >= 21 */
+    uint32_t ver_idx;            /*  4 B: SpokeChunkBank version index */
+    uint32_t chunk_idx;          /*  4 B: SpokeChunkBank chunk index */
+    int32_t prev_off;            /*  4 B: previous chunk-relative survivor offset */
+    uint32_t step_ext_cap;       /*  4 B */
+    uint32_t per_idx;            /*  4 B */
+    uint32_t per_len;            /*  4 B */
+    uint32_t m_node[4];          /* 16 B: 16-ary COW multiplier DAG spine */
+    uint8_t m_slot[4];           /*  4 B: slot index along m_node[0..3] */
+    uint8_t mdepth;              /*  1 B */
+    uint8_t cur_idx;             /*  1 B */
+    uint8_t cur_len;             /*  1 B */
+    uint8_t is_periodic;         /*  1 B */
+    uint64_t step_even[21];      /* 168 B: 2*p * k for k = 0..20 -> TOTAL = 256 B */
+} WalkCold;
+
+_Static_assert(sizeof(WalkCold) == 256, "WalkCold must be 256 bytes (power of 2)");
+
+/* 8-byte binary Multiplier-Zipper frame (used by canonical ZipperWheelBuilder) */
 typedef struct {
     uint32_t right_ref;
     uint32_t pad;
@@ -40,20 +65,20 @@ typedef struct {
 
 _Static_assert(sizeof(MZipFrame) == 8, "MZipFrame must be 8 bytes (power of 2)");
 
-/* 512-byte cold Multiplier-Zipper state (touched ONLY at leaf strike) */
+/* 512-byte binary WalkCold (used by canonical ZipperWheelBuilder oracle tests) */
 typedef struct {
     uint64_t prime;
     uint64_t two_prime;
     uint64_t *step_ext;
     uint32_t mdepth;
-    uint32_t chunk_idx;
     uint32_t ver_idx;
     uint32_t step_ext_cap;
+    uint32_t pad0;
     MZipFrame mstack[40];
     uint64_t step_inline[19];
-} WalkCold;
+} WalkColdBin;
 
-_Static_assert(sizeof(WalkCold) == 512, "WalkCold must be 512 bytes (power of 2)");
+_Static_assert(sizeof(WalkColdBin) == 512, "WalkColdBin must be 512 bytes (power of 2)");
 
 /* 32-byte binary Huet Zipper frame (used by canonical ZipperWheelBuilder) */
 typedef struct {
@@ -67,7 +92,7 @@ typedef struct {
 
 _Static_assert(sizeof(ZipFrame) == 32, "ZipFrame must be 32 bytes (power of 2)");
 
-/* 128-byte Wide 16-ary Huet Zipper frame (indexed via depth << 7) */
+/* 128-byte Upper 16-ary Huet Zipper spine frame (indexed via depth << 7) */
 typedef struct {
     uint64_t sub_start;
     uint64_t sub_end;
@@ -81,6 +106,18 @@ typedef struct {
 
 _Static_assert(sizeof(ZipFrame16) == 128, "ZipFrame16 must be 128 bytes (power of 2)");
 
+/* Active Leaf-Parent 256-Spoke Huet Zipper Frame (1 per ZipperSieve, L1-pinned) */
+typedef struct {
+    uint64_t sub_start;
+    uint64_t sub_end;
+    uint32_t super_id;
+    uint32_t cur_slot;
+    uint32_t arity;
+    uint32_t active;
+    uint64_t waiter_mask[4];
+    uint32_t slot_waiters[256];
+} ZipFrame256;
+
 /* 16-byte dormant prime entry */
 typedef struct {
     uint64_t prime;
@@ -90,54 +127,59 @@ typedef struct {
 _Static_assert(sizeof(DormantPrime) == 16, "DormantPrime must be 16 bytes (power of 2)");
 
 typedef struct {
-    uint64_t wide_cmps;         /* 16-way parallel comparator evaluations */
+    uint64_t wide_cmps;         /* Wide comparator evaluations (16-way or 256-way) */
     uint64_t wasted_hits;       /* Duplicate or closed-leaf hits (always 0) */
-    uint64_t lca_probes;        /* Exponential finger search probes */
+    uint64_t lca_probes;        /* Intra-Super256 + Exponential Finger LCA probes */
     uint64_t deferred_strikes;  /* Unique-SPF composite strikes */
-    uint64_t subtree_skips;     /* Strike-free GAP / WideNode16 skips */
+    uint64_t subtree_skips;     /* O(1) strike-free spoke-run & subtree skips */
     uint64_t palindromic_strikes;
     uint64_t dag_nodes_created;
     uint64_t wide_nodes_created;
     uint32_t max_base_prime;
+    uint32_t threads_used;
     size_t peak_memory_bytes;
 } ZipperTelemetry;
 
-typedef struct ZipperChunkBank ZipperChunkBank;
+typedef struct SpokeChunkBank SpokeChunkBank;
 
 typedef struct {
-    WheelDag dag;
     WideDag wdag;
-    ZipperChunkBank *chunks;
+    const WideDag *dag_view;     /* Points to &wdag (1T) or shared WideDag (worker) */
+    SpokeChunkBank *chunks;
+    bool owns_chunks;
 
-    /* Completed primorial wheel & half-wheel for dynamic palindromic promotion */
-    uint32_t base_wheel_ref;
-    uint32_t base_half_ref;
-    uint32_t wide_base_ref;
+    /* Periodic spoke half-gap tables for small primes (p <= 13) */
+    uint8_t *w7_hgaps;
+    uint8_t *w11_hgaps;
+    uint8_t *base_hgaps;
+    uint64_t base_phi;
     uint64_t base_period;
+    uint32_t wide_base_ref;
     uint32_t base_prime;
     uint32_t epoch_stage;
+    uint32_t small_idx;          /* Emits {2, 3, ..., base_prime} before spokes */
 
-    /* Foreground Wide 16-ary Huet Zipper state */
-    ZipFrame16 wstack[16];
-    uint32_t wdepth;
-    uint32_t focus_ref;      /* Current leaf WideRef (OPEN or GAP) */
-    uint32_t due_here;       /* WalkHot due at current leaf */
+    /* Foreground Upper 16-ary Spine + Active 256-Spoke Leaf Frame */
+    ZipFrame16 ustack[16];
+    uint32_t udepth;
+    ZipFrame256 lframe;
+    uint32_t due_here;
     uint32_t overflow_waiters;
-    uint64_t win_start;      /* Integer start of current window */
-    uint64_t win_rel;        /* Relative offset inside current window */
-    uint64_t win_ext;        /* Total span of current window */
+    uint64_t win_start;
+    uint64_t win_rel;
+    uint64_t win_ext;
     uint64_t max_limit_hint;
     uint64_t sqrt_limit_hint;
-    bool reported_two;
     bool focus_active;
+    bool has_pending_leaf;
 
-    /* Active GraphWalk arenas (16B hot + 512B cold) */
+    /* Active GraphWalk arenas (16B hot + 256B cold) */
     WalkHot *hot;
     WalkCold *cold;
     uint32_t walk_count;
     uint32_t walk_cap;
 
-    /* Dormant prime FIFO */
+    /* Dormant prime FIFO (used in dynamic unbounded window mode) */
     DormantPrime *dormant;
     uint32_t dormant_count;
     uint32_t dormant_head;
@@ -156,9 +198,9 @@ typedef struct {
 
 ZipperSieve *zipper_sieve_open(uint64_t max_limit_hint, const SieveHooks *hooks);
 int zipper_sieve_next(ZipperSieve *s, uint64_t limit, uint64_t *prime_out);
-/* Pure sublinear subtree-skipping prime counter: skips entire strike-free
-   WideNode16 subtrees in O(1) via node_opens once past sqrt(limit)! */
 uint64_t zipper_sieve_count(uint64_t limit, ZipperTelemetry *tel_out);
+uint64_t zipper_sieve_count_parallel(uint64_t limit, uint32_t threads,
+                                     ZipperTelemetry *tel_out);
 void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out);
 void zipper_sieve_close(ZipperSieve *s);
 
@@ -186,7 +228,7 @@ typedef struct {
     uint32_t due_here;
 
     WalkHot *hot;
-    WalkCold *cold;
+    WalkColdBin *cold;
     uint32_t walk_count;
     uint32_t walk_cap;
 
