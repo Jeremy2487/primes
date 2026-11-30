@@ -8,7 +8,7 @@ LDFLAGS += -lm
 CORE_SRCS = wheel_dag.c sieve.c
 CORE_HDRS = sieve.h wheel_dag.h
 
-.PHONY: all check bench clean
+.PHONY: all check bench ablation clean
 
 all: zipper-sieve
 
@@ -34,6 +34,9 @@ bench: bench_sieve zipper-sieve
 	./bench_sieve 16000000
 	./bench_sieve 64000000
 	./zipper-sieve 250000000 --scaling
+
+ablation: zipper-sieve
+	./zipper-sieve --ablation
 
 clean:
 	$(RM) -r "$(BUILD)" zipper-sieve bench_sieve

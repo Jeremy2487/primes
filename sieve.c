@@ -8,30 +8,17 @@
 
 __extension__ typedef unsigned __int128 u128;
 
-#define SIEVE_SLAB_CAP    4096U
-#define DEFAULT_WHEEL_CAP 9699690ULL
+#define SIEVE_SLAB_CAP     4096U
+#define DEFAULT_WHEEL_CAP  9699690ULL
+#define SLICE_L0_WORDS     4096U   /* 4096 * 8B = 32 KiB L1-resident slice */
+#define MAX_TPL_PRIMES     64U
 
-/*
- * Compact Bengelloun Dual Multiplier Walk (`wasted_hits == 0`):
- *   - PrimeWalk (`is_prime == 1`, spawned ONLY for p = P[q] <= sqrt(n) at p^2):
- *       walks cur_idx = q, q + 1, ... while P[cur_idx] * p <= n, striking every
- *       p_b-rough semiprime p * P[cur_idx] once and recording spf_idx = q.
- *   - CompositeWalk (`is_prime == 0`, spawned for p_b-rough composite m <= n / P[0]):
- *       walks cur_idx = 0, 1, ..., spf_idx(m) while P[cur_idx] * m <= n, striking
- *       every p_b-rough composite P[cur_idx] * m with Omega >= 3 once and recording
- *       spf_idx = cur_idx.
- */
-typedef struct MultWalk {
-    uint64_t m;
-    uint32_t cur_idx;
-    uint32_t meta;           /* bit 31: is_prime; bits 0..30: spf_idx */
-    uint32_t spoke_idx;      /* Spoke index in [0, phi_B)             */
-    uint32_t next_in_bucket; /* 1-based arena index or 0              */
-} MultWalk;
-
-#define WALK_META_PACK(is_p, spf) (((uint32_t)(is_p) << 31U) | ((uint32_t)(spf) & 0x7FFFFFFFU))
-#define WALK_META_IS_P(meta)      (((meta) >> 31U) != 0U)
-#define WALK_META_SPF(meta)       ((meta) & 0x7FFFFFFFU)
+typedef struct WordTemplate {
+    uint32_t  prime;
+    uint32_t  len_words;   /* W_unit * prime */
+    uint32_t  phase;
+    uint64_t *words;       /* 1 = keep, 0 = purge multiple of `prime` */
+} WordTemplate;
 
 struct sieve {
     uint64_t      out_buf[SIEVE_SLAB_CAP];
@@ -42,50 +29,34 @@ struct sieve {
     uint64_t      sqrt_n;
 
     CompiledWheel wheel;
-    uint32_t     *rem_to_spoke;   /* [0 .. B - 1] -> spoke index in [0, phi_B) */
     uint64_t      B64;
     uint64_t      inv_B;
+    uint32_t     *rem_to_spoke;   /* [0 .. B - 1] -> spoke idx in [0, phi)     */
+    uint32_t     *le_spoke_count; /* [0 .. B - 1] -> count of spokes <= r      */
 
-    /* Compact zero-memset generation stamp over phi(B) open spokes */
-    uint64_t     *stamp;          /* [0 .. phi_B - 1]: (gen << 32) | wid       */
+    /* Word-aligned super-period (k_align copies of W_{p_b} = W_unit * 64 spokes) */
+    uint32_t      k_align;
+    uint32_t      phi_w;          /* k_align * phi_B == 64 * W_unit            */
+    uint32_t      W_unit;
+    uint64_t      B_w;            /* k_align * B                               */
+    uint32_t     *super_spokes;   /* [0 .. phi_w - 1]: offsets in [0, B_w)     */
 
-    /* 2-Level Repeat Directory over C = floor(n / B) + 1 copies */
-    uint64_t      total_copies;
-    uint32_t      dir_shift;
-    uint32_t      M_1;
-    uint32_t      dir_mask;
-    uint32_t     *macro_dir;
-    uint32_t     *page_pool;
-    uint32_t     *page_next_free;
-    uint32_t      page_pool_cap;
-    uint32_t      fresh_page_top;
-    uint32_t      free_page_head;
-    uint32_t      active_pages;
-    uint32_t      peak_pages;
+    /* 3-Level 64-ary Coalescing Gap-Purging Graph */
+    uint64_t      total_spokes;
+    uint64_t      num_l0_words;
+    uint64_t      num_l1_words;
+    uint64_t      num_l2_words;
+    uint64_t     *l0;             /* 1 = Open, 0 = Purged Gap                  */
+    uint64_t     *l1;             /* bit b == 1 iff l0[64*g + b] != 0          */
+    uint64_t     *l2;             /* bit b == 1 iff l1[64*top + b] != 0        */
 
-    /* Discovered p_b-rough primes up to first sentinel prime > n / P[0] */
-    uint64_t     *P;
-    uint32_t      P_count;
-    uint32_t      P_cap;
-    uint64_t      P0;
-    uint64_t      max_mult;
-    bool          sentinel_recorded;
-
-    /* Arena + O(1) free-list of active MultWalks (1-indexed; 0 = null) */
-    MultWalk     *arena;
-    uint32_t      arena_len;
-    uint32_t      arena_cap;
-    uint32_t      free_walk_head;
-    uint64_t      active_walks;
-    uint64_t      peak_walks;
-
-    /* Streaming cursor */
-    uint64_t      cur_c;
-    uint32_t      cur_spoke;
-    uint32_t      gen_epoch_offset;
-    bool          copy_entered;
+    /* Streaming readout cursor over L2 -> L1 -> L0 */
     bool          base_emitted;
     bool          done;
+    uint64_t      emit_top;
+    uint64_t      emit_tmask;
+    uint64_t      emit_g;
+    uint64_t      emit_gmask;
 
     SieveStats    stats;
 };
@@ -117,128 +88,442 @@ static inline void fast_divmod_B(
     *r_out = (uint32_t)r;
 }
 
-static uint32_t alloc_micro_page_slow(sieve *s) {
-    uint32_t pid = 0U;
-    if (s->free_page_head != 0U) {
-        pid = s->free_page_head;
-        s->free_page_head = s->page_next_free[pid];
-        s->stats.dir_manage_ops += 2ULL;
-    } else {
-        assert(s->fresh_page_top < s->page_pool_cap);
-        pid = s->fresh_page_top++;
-        memset(&s->page_pool[(size_t)pid * s->M_1], 0, (size_t)s->M_1 * sizeof(uint32_t));
-        s->stats.dir_manage_ops += (uint64_t)s->M_1 + 1ULL;
+static bool is_small_prime(uint32_t x) {
+    if (x < 2U) {
+        return false;
     }
-    s->active_pages++;
-    if (s->active_pages > s->peak_pages) {
-        s->peak_pages = s->active_pages;
+    if ((x & 1U) == 0U) {
+        return x == 2U;
     }
-    return pid;
+    for (uint32_t d = 3U; d <= x / d; d += 2U) {
+        if ((x % d) == 0U) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static inline void recycle_micro_page(sieve *s, uint32_t m1, uint32_t pid) {
-    s->macro_dir[m1] = 0U;
-    s->page_next_free[pid] = s->free_page_head;
-    s->free_page_head = pid;
-    assert(s->active_pages > 0U);
-    s->active_pages--;
-    s->stats.dir_manage_ops += 3ULL;
-}
-
-static uint32_t grow_arena_and_alloc(sieve *s) {
-    uint32_t new_cap = s->arena_cap * 2U;
-    MultWalk *next_arena = (MultWalk *)realloc(s->arena, (size_t)new_cap * sizeof(MultWalk));
-    if (!next_arena) {
-        abort();
-    }
-    s->stats.mult_transition_ops += (uint64_t)s->arena_len * 3ULL;
-    s->arena = next_arena;
-    s->arena_cap = new_cap;
-    s->stats.mult_transition_ops += 1ULL;
-    return s->arena_len++;
-}
-
-static inline uint32_t alloc_walk_fast(sieve *s, uint64_t *mult_ops) {
-    uint64_t aw = s->active_walks + 1ULL;
-    s->active_walks = aw;
-    if (aw > s->peak_walks) {
-        s->peak_walks = aw;
-    }
-    uint32_t fh = s->free_walk_head;
-    if (fh != 0U) {
-        s->free_walk_head = s->arena[fh].next_in_bucket;
-        *mult_ops += 2ULL;
-        return fh;
-    }
-    if (__builtin_expect(s->arena_len == s->arena_cap, 0)) {
-        return grow_arena_and_alloc(s);
-    }
-    *mult_ops += 1ULL;
-    return s->arena_len++;
-}
-
-static inline void park_walk_fast(
-    sieve *s,
-    uint32_t wid,
-    uint64_t target,
-    uint64_t cur_c,
-    uint32_t cur_gen,
-    uint64_t B64,
-    uint64_t inv_B,
-    const uint32_t *rem_to_spoke,
-    uint32_t dir_shift,
-    uint32_t dir_mask,
-    uint32_t M_1,
-    uint64_t *drain_ops,
-    uint64_t *mult_ops
+static uint64_t next_open_spoke(
+    const sieve *s, uint64_t s_start, uint64_t *ops_counter
 ) {
-    uint64_t tc = 0ULL;
-    uint32_t tr = 0U;
-    fast_divmod_B(B64, inv_B, target, &tc, &tr);
-    uint32_t sp = rem_to_spoke[tr];
-    assert(sp < s->wheel.phi_B);
-    *mult_ops += 5ULL;
+    uint64_t w = s_start >> 6U;
+    if (w >= s->num_l0_words) {
+        return UINT64_MAX;
+    }
+    uint32_t b0 = (uint32_t)(s_start & 63ULL);
+    uint64_t bits = s->l0[w] & (~0ULL << b0);
+    *ops_counter += 2ULL;
+    if (bits != 0ULL) {
+        return (w << 6U) | (uint64_t)__builtin_ctzll(bits);
+    }
 
-    if (__builtin_expect(tc == cur_c, 0)) {
-        if ((uint32_t)(s->stamp[sp] >> 32U) == cur_gen) {
-            s->stats.wasted_hits += 1ULL;
+    uint64_t w_next = w + 1ULL;
+    if (w_next >= s->num_l0_words) {
+        return UINT64_MAX;
+    }
+
+    uint64_t g0 = w_next >> 6U;
+    uint32_t gb0 = (uint32_t)(w_next & 63ULL);
+    uint64_t gmask = s->l1[g0] & (~0ULL << gb0);
+    *ops_counter += 2ULL;
+    if (gmask != 0ULL) {
+        uint64_t w_hit = (g0 << 6U) | (uint64_t)__builtin_ctzll(gmask);
+        uint64_t lbits = s->l0[w_hit];
+        assert(lbits != 0ULL);
+        *ops_counter += 2ULL;
+        return (w_hit << 6U) | (uint64_t)__builtin_ctzll(lbits);
+    }
+
+    uint64_t g_next = g0 + 1ULL;
+    if (g_next >= s->num_l1_words) {
+        return UINT64_MAX;
+    }
+
+    uint64_t top = g_next >> 6U;
+    uint32_t tb0 = (uint32_t)(g_next & 63ULL);
+    uint64_t tmask = s->l2[top] & (~0ULL << tb0);
+    *ops_counter += 2ULL;
+
+    for (;;) {
+        if (tmask != 0ULL) {
+            uint64_t g_hit = (top << 6U) | (uint64_t)__builtin_ctzll(tmask);
+            uint64_t gm = s->l1[g_hit];
+            assert(gm != 0ULL);
+            uint64_t w_hit = (g_hit << 6U) | (uint64_t)__builtin_ctzll(gm);
+            uint64_t lb = s->l0[w_hit];
+            assert(lb != 0ULL);
+            *ops_counter += 4ULL;
+            return (w_hit << 6U) | (uint64_t)__builtin_ctzll(lb);
         }
-        s->stamp[sp] = ((uint64_t)cur_gen << 32U) | (uint64_t)wid;
-        *drain_ops += 3ULL;
-        return;
+        top++;
+        if (top >= s->num_l2_words) {
+            return UINT64_MAX;
+        }
+        tmask = s->l2[top];
+        *ops_counter += 1ULL;
     }
-
-    assert(tc > cur_c && tc < s->total_copies);
-    uint32_t m1 = (uint32_t)(tc >> dir_shift);
-    uint32_t m2 = (uint32_t)tc & dir_mask;
-    uint32_t pid = s->macro_dir[m1];
-    if (__builtin_expect(pid == 0U, 0)) {
-        pid = alloc_micro_page_slow(s);
-        s->macro_dir[m1] = pid;
-    }
-    uint32_t *bucket_slot = &s->page_pool[(size_t)pid * M_1 + m2];
-    MultWalk *w = &s->arena[wid];
-    w->spoke_idx = sp;
-    w->next_in_bucket = *bucket_slot;
-    *bucket_slot = wid;
-    *mult_ops += 5ULL;
 }
 
-static uint32_t append_prime_P(sieve *s, uint64_t p, uint64_t *emit_ops) {
-    if (__builtin_expect(s->P_count == s->P_cap, 0)) {
-        uint32_t new_cap = s->P_cap * 2U;
-        uint64_t *next_P = (uint64_t *)realloc(s->P, (size_t)new_cap * sizeof(uint64_t));
-        if (!next_P) {
-            abort();
+static inline uint64_t decode_spoke(const sieve *s, uint64_t s_idx) {
+    uint64_t w = s_idx >> 6U;
+    uint64_t super_c = w / (uint64_t)s->W_unit;
+    uint32_t rem_w = (uint32_t)(w - super_c * (uint64_t)s->W_unit);
+    return super_c * s->B_w + (uint64_t)s->super_spokes[(rem_w << 6U) | (uint32_t)(s_idx & 63ULL)];
+}
+
+static inline uint64_t encode_rough_int(const sieve *s, uint64_t x) {
+    uint64_t c = 0ULL;
+    uint32_t r = 0U;
+    fast_divmod_B(s->B64, s->inv_B, x, &c, &r);
+    uint32_t sp = s->rem_to_spoke[r];
+    assert(sp < s->wheel.phi_B);
+    return c * (uint64_t)s->wheel.phi_B + (uint64_t)sp;
+}
+
+static bool build_and_purge_graph(sieve *s, int32_t max_templates) {
+    const uint64_t B64 = s->B64;
+    const uint64_t inv_B = s->inv_B;
+    const uint32_t phi = s->wheel.phi_B;
+    const uint32_t W_unit = s->W_unit;
+    const uint32_t phi_w = s->phi_w;
+    const uint64_t B_w = s->B_w;
+    const uint32_t * restrict rem_to_spoke = s->rem_to_spoke;
+    const uint32_t * restrict le_spoke_count = s->le_spoke_count;
+    const uint32_t * restrict super_spokes = s->super_spokes;
+
+    WordTemplate tpls[MAX_TPL_PRIMES];
+    memset(tpls, 0, sizeof(tpls));
+    uint32_t num_tpl = 0U;
+    uint32_t p_tpl_max = s->wheel.p_b;
+
+    uint32_t max_allowed = (max_templates < 0)
+        ? MAX_TPL_PRIMES
+        : ((uint32_t)max_templates < MAX_TPL_PRIMES ? (uint32_t)max_templates : MAX_TPL_PRIMES);
+
+    double density = (double)phi / (double)B64;
+    double pre_tpl_density = density;
+
+    for (uint32_t cand = s->wheel.p_b + 2U;
+         num_tpl < max_allowed && (uint64_t)cand <= s->sqrt_n;
+         cand += 2U) {
+        if (!is_small_prime(cand)) {
+            continue;
         }
-        *emit_ops += (uint64_t)s->P_count;
-        s->P = next_P;
-        s->P_cap = new_cap;
+        uint64_t t_words = (uint64_t)W_unit * (uint64_t)cand;
+        if (max_templates < 0) {
+            if (t_words > 16384ULL || t_words * 4ULL > s->num_l0_words) {
+                break;
+            }
+            double expected_strikes = density * (double)s->limit / (double)cand;
+            double saved_ops = 10.5 * expected_strikes;
+            double cost_ops = (double)s->num_l0_words * 1.25 + (double)t_words + (double)phi_w * 5.0;
+            if (saved_ops <= cost_ops * 1.15) {
+                break;
+            }
+        } else if (t_words > 32768ULL) {
+            break;
+        }
+
+        uint64_t *tw = (uint64_t *)malloc((size_t)t_words * sizeof(uint64_t));
+        if (!tw) {
+            for (uint32_t k = 0U; k < num_tpl; k++) {
+                free(tpls[k].words);
+            }
+            return false;
+        }
+        memset(tw, 0xFF, (size_t)t_words * sizeof(uint64_t));
+        s->stats.ops_template_paste += t_words;
+
+        for (uint32_t j = 0U; j < phi_w; j++) {
+            uint64_t mult_val = (uint64_t)cand * (uint64_t)super_spokes[j];
+            uint64_t tc = 0ULL;
+            uint32_t tr = 0U;
+            fast_divmod_B(B64, inv_B, mult_val, &tc, &tr);
+            uint64_t s_idx = tc * (uint64_t)phi + (uint64_t)rem_to_spoke[tr];
+            assert((s_idx >> 6U) < t_words);
+            tw[s_idx >> 6U] &= ~(1ULL << (s_idx & 63ULL));
+        }
+        s->stats.ops_template_paste += (uint64_t)phi_w * 5ULL;
+
+        tpls[num_tpl].prime = cand;
+        tpls[num_tpl].len_words = (uint32_t)t_words;
+        tpls[num_tpl].phase = 0U;
+        tpls[num_tpl].words = tw;
+        p_tpl_max = cand;
+        num_tpl++;
+        density *= (double)(cand - 1U) / (double)cand;
     }
-    uint32_t q_idx = s->P_count++;
-    s->P[q_idx] = p;
-    *emit_ops += 1ULL;
-    return q_idx;
+
+    s->stats.template_primes = num_tpl;
+    s->stats.p_template_max = p_tpl_max;
+    if (num_tpl > 0U) {
+        double bulk_frac = pre_tpl_density - density;
+        if (bulk_frac > 0.0) {
+            s->stats.template_strikes_est = (uint64_t)(bulk_frac * (double)s->limit);
+        }
+    }
+
+    uint64_t tpl_prime_spoke[MAX_TPL_PRIMES];
+    for (uint32_t i = 0U; i < num_tpl; i++) {
+        tpl_prime_spoke[i] = encode_rough_int(s, (uint64_t)tpls[i].prime);
+    }
+
+    uint64_t * restrict l0 = s->l0;
+    uint64_t * restrict l1 = s->l1;
+    uint64_t * restrict l2 = s->l2;
+    uint64_t l0_collapsed = 0ULL;
+    uint64_t l1_collapsed = 0ULL;
+    uint64_t paste_ops = 0ULL;
+
+    for (uint64_t w_start = 0ULL; w_start < s->num_l0_words; w_start += SLICE_L0_WORDS) {
+        uint64_t w_end = w_start + SLICE_L0_WORDS;
+        if (w_end > s->num_l0_words) {
+            w_end = s->num_l0_words;
+        }
+        size_t slice_len = (size_t)(w_end - w_start);
+        uint64_t * restrict dst_slice = &l0[w_start];
+
+        memset(dst_slice, 0xFF, slice_len * sizeof(uint64_t));
+        paste_ops += (uint64_t)slice_len;
+
+        for (uint32_t i = 0U; i < num_tpl; i++) {
+            const uint64_t * restrict src_tpl = tpls[i].words;
+            uint32_t tlen = tpls[i].len_words;
+            uint32_t ph = tpls[i].phase;
+            size_t rem = slice_len;
+            uint64_t * restrict d = dst_slice;
+            while (rem > 0U) {
+                size_t chunk = tlen - ph;
+                if (chunk > rem) {
+                    chunk = rem;
+                }
+                const uint64_t * restrict sc = &src_tpl[ph];
+                for (size_t k = 0U; k < chunk; k++) {
+                    d[k] &= sc[k];
+                }
+                d += chunk;
+                rem -= chunk;
+                ph += (uint32_t)chunk;
+                if (ph == tlen) {
+                    ph = 0U;
+                }
+            }
+            tpls[i].phase = ph;
+            paste_ops += (uint64_t)slice_len;
+        }
+
+        if (w_start == 0ULL) {
+            l0[0] &= ~1ULL;
+        }
+        for (uint32_t i = 0U; i < num_tpl; i++) {
+            uint64_t sp_q = tpl_prime_spoke[i];
+            uint64_t w_q = sp_q >> 6U;
+            if (w_q >= w_start && w_q < w_end && sp_q < s->total_spokes) {
+                l0[w_q] |= (1ULL << (sp_q & 63ULL));
+            }
+        }
+        if (w_end == s->num_l0_words) {
+            uint32_t tail_bits = (uint32_t)(s->total_spokes & 63ULL);
+            if (tail_bits != 0U) {
+                l0[s->num_l0_words - 1ULL] &= ((1ULL << tail_bits) - 1ULL);
+            } else if (s->total_spokes == 0ULL) {
+                l0[0] = 0ULL;
+            }
+        }
+
+        uint64_t g_start = w_start >> 6U;
+        uint64_t g_end = (w_end + 63ULL) >> 6U;
+        uint64_t top_idx = g_start >> 6U;
+        uint64_t tmask = 0ULL;
+
+        for (uint64_t g = g_start; g < g_end; g++) {
+            uint64_t gw_lo = g << 6U;
+            uint64_t gw_hi = gw_lo + 64ULL;
+            if (gw_hi > w_end) {
+                gw_hi = w_end;
+            }
+            uint64_t gmask = 0ULL;
+            for (uint64_t w = gw_lo; w < gw_hi; w++) {
+                if (l0[w] != 0ULL) {
+                    gmask |= (1ULL << (w & 63ULL));
+                } else {
+                    l0_collapsed += 1ULL;
+                }
+            }
+            l1[g] = gmask;
+            if (gmask != 0ULL) {
+                tmask |= (1ULL << (g & 63ULL));
+            } else {
+                l1_collapsed += 1ULL;
+            }
+            paste_ops += (gw_hi - gw_lo) + 2ULL;
+        }
+        l2[top_idx] = tmask;
+    }
+
+    for (uint32_t i = 0U; i < num_tpl; i++) {
+        free(tpls[i].words);
+    }
+    s->stats.ops_template_paste += paste_ops;
+
+    uint64_t purge_ops = 0ULL;
+    uint64_t indiv_purges = 0ULL;
+    uint64_t s_search = (num_tpl > 0U) ? (tpl_prime_spoke[num_tpl - 1U] + 1ULL) : 1ULL;
+
+    while (s_search < s->total_spokes) {
+        uint64_t s_p = next_open_spoke(s, s_search, &purge_ops);
+        if (s_p == UINT64_MAX) {
+            break;
+        }
+        uint64_t p = decode_spoke(s, s_p);
+        purge_ops += 3ULL;
+        if (p > s->sqrt_n) {
+            break;
+        }
+
+        uint64_t max_m = s->limit / p;
+        uint64_t c_M = 0ULL;
+        uint32_t r_M = 0U;
+        fast_divmod_B(B64, inv_B, max_m, &c_M, &r_M);
+        uint64_t s_hi = c_M * (uint64_t)phi + (uint64_t)le_spoke_count[r_M] - 1ULL;
+        purge_ops += 5ULL;
+
+        uint64_t w_lo = s_p >> 6U;
+        uint64_t w_hi = s_hi >> 6U;
+        uint64_t lo_mask = ~0ULL << (s_p & 63ULL);
+        uint64_t hi_mask = ((s_hi & 63ULL) == 63ULL)
+            ? ~0ULL
+            : ((1ULL << ((s_hi & 63ULL) + 1ULL)) - 1ULL);
+
+        if (w_lo == w_hi) {
+            uint64_t bits = l0[w_lo] & lo_mask & hi_mask;
+            uint64_t super_c = w_lo / (uint64_t)W_unit;
+            uint32_t rem_w = (uint32_t)(w_lo - super_c * (uint64_t)W_unit);
+            uint64_t word_base = super_c * B_w;
+            const uint32_t * restrict w_spokes = &super_spokes[(size_t)rem_w << 6U];
+            purge_ops += 4ULL;
+
+            while (bits != 0ULL) {
+                uint32_t b = 63U - (uint32_t)__builtin_clzll(bits);
+                bits ^= (1ULL << b);
+                uint64_t m = word_base + (uint64_t)w_spokes[b];
+                uint64_t target = p * m;
+
+                uint64_t tc = 0ULL;
+                uint32_t tr = 0U;
+                fast_divmod_B(B64, inv_B, target, &tc, &tr);
+                uint64_t st_idx = tc * (uint64_t)phi + (uint64_t)rem_to_spoke[tr];
+                uint64_t wt = st_idx >> 6U;
+                uint64_t tbit = 1ULL << (st_idx & 63ULL);
+
+                uint64_t old_w = l0[wt];
+                if (__builtin_expect((old_w & tbit) == 0ULL, 0)) {
+                    s->stats.wasted_hits += 1ULL;
+                } else {
+                    uint64_t new_w = old_w & ~tbit;
+                    l0[wt] = new_w;
+                    indiv_purges += 1ULL;
+                    if (__builtin_expect(new_w == 0ULL, 0)) {
+                        l0_collapsed += 1ULL;
+                        uint64_t gt = wt >> 6U;
+                        uint64_t new_g = l1[gt] & ~(1ULL << (wt & 63ULL));
+                        l1[gt] = new_g;
+                        if (__builtin_expect(new_g == 0ULL, 0)) {
+                            l1_collapsed += 1ULL;
+                            l2[gt >> 6U] &= ~(1ULL << (gt & 63ULL));
+                        }
+                    }
+                }
+                purge_ops += 9ULL;
+            }
+        } else {
+            uint64_t g_lo = w_lo >> 6U;
+            uint64_t g_hi = w_hi >> 6U;
+
+            for (uint64_t g = g_hi + 1ULL; g-- > g_lo; ) {
+                uint64_t top_word = l2[g >> 6U];
+                purge_ops += 1ULL;
+                if (__builtin_expect((top_word & (1ULL << (g & 63ULL))) == 0ULL, 0)) {
+                    if (top_word == 0ULL) {
+                        uint64_t block_floor = (g >> 6U) << 6U;
+                        g = (block_floor > g_lo) ? block_floor : g_lo;
+                    }
+                    continue;
+                }
+
+                uint64_t gmask = l1[g];
+                if (g == g_hi) {
+                    uint32_t whi_b = (uint32_t)(w_hi & 63ULL);
+                    gmask &= (whi_b == 63U) ? ~0ULL : ((1ULL << (whi_b + 1U)) - 1ULL);
+                }
+                if (g == g_lo) {
+                    gmask &= (~0ULL << (w_lo & 63ULL));
+                }
+                purge_ops += 2ULL;
+
+                while (gmask != 0ULL) {
+                    uint32_t wb = 63U - (uint32_t)__builtin_clzll(gmask);
+                    gmask ^= (1ULL << wb);
+                    uint64_t w = (g << 6U) | (uint64_t)wb;
+                    uint64_t bits = l0[w];
+                    if (w == w_hi) {
+                        bits &= hi_mask;
+                    }
+                    if (w == w_lo) {
+                        bits &= lo_mask;
+                    }
+
+                    uint64_t super_c = w / (uint64_t)W_unit;
+                    uint32_t rem_w = (uint32_t)(w - super_c * (uint64_t)W_unit);
+                    uint64_t word_base = super_c * B_w;
+                    const uint32_t * restrict w_spokes = &super_spokes[(size_t)rem_w << 6U];
+                    purge_ops += 4ULL;
+
+                    while (bits != 0ULL) {
+                        uint32_t b = 63U - (uint32_t)__builtin_clzll(bits);
+                        bits ^= (1ULL << b);
+                        uint64_t m = word_base + (uint64_t)w_spokes[b];
+                        uint64_t target = p * m;
+
+                        uint64_t tc = 0ULL;
+                        uint32_t tr = 0U;
+                        fast_divmod_B(B64, inv_B, target, &tc, &tr);
+                        uint64_t st_idx = tc * (uint64_t)phi + (uint64_t)rem_to_spoke[tr];
+                        uint64_t wt = st_idx >> 6U;
+                        uint64_t tbit = 1ULL << (st_idx & 63ULL);
+
+                        uint64_t old_w = l0[wt];
+                        if (__builtin_expect((old_w & tbit) == 0ULL, 0)) {
+                            s->stats.wasted_hits += 1ULL;
+                        } else {
+                            uint64_t new_w = old_w & ~tbit;
+                            l0[wt] = new_w;
+                            indiv_purges += 1ULL;
+                            if (__builtin_expect(new_w == 0ULL, 0)) {
+                                l0_collapsed += 1ULL;
+                                uint64_t gt = wt >> 6U;
+                                uint64_t new_g = l1[gt] & ~(1ULL << (wt & 63ULL));
+                                l1[gt] = new_g;
+                                if (__builtin_expect(new_g == 0ULL, 0)) {
+                                    l1_collapsed += 1ULL;
+                                    l2[gt >> 6U] &= ~(1ULL << (gt & 63ULL));
+                                }
+                            }
+                        }
+                        purge_ops += 9ULL;
+                    }
+                }
+            }
+        }
+
+        s_search = s_p + 1ULL;
+    }
+
+    s->stats.individual_purges = indiv_purges;
+    s->stats.l0_gaps_collapsed = l0_collapsed;
+    s->stats.l1_gaps_collapsed = l1_collapsed;
+    s->stats.ops_gap_purge += purge_ops;
+    return true;
 }
 
 static void sieve_refill(sieve *s) {
@@ -248,6 +533,9 @@ static void sieve_refill(sieve *s) {
         return;
     }
 
+    size_t out_len = 0U;
+    uint64_t emit_ops = 0ULL;
+
     if (!s->base_emitted) {
         s->base_emitted = true;
         if (s->limit < 2ULL) {
@@ -256,236 +544,101 @@ static void sieve_refill(sieve *s) {
         }
         for (uint32_t i = 0U; i < s->wheel.num_base_primes; i++) {
             uint64_t bp = (uint64_t)s->wheel.base_primes[i];
-            s->stats.prime_emit_ops += 1ULL;
+            emit_ops += 1ULL;
             if (bp > s->limit) {
+                s->out_len = out_len;
+                s->stats.primes_emitted += (uint64_t)out_len;
+                s->stats.ops_prime_emit += emit_ops;
                 s->done = true;
                 return;
             }
-            s->out_buf[s->out_len++] = bp;
-            s->stats.primes_emitted += 1ULL;
-            s->stats.prime_emit_ops += 1ULL;
+            s->out_buf[out_len++] = bp;
+            emit_ops += 1ULL;
         }
-        if (s->limit <= (uint64_t)s->wheel.p_b) {
+        if (s->total_spokes == 0ULL || s->limit <= (uint64_t)s->wheel.p_b) {
+            s->out_len = out_len;
+            s->stats.primes_emitted += (uint64_t)out_len;
+            s->stats.ops_prime_emit += emit_ops;
             s->done = true;
             return;
         }
-        s->cur_c = 0ULL;
-        s->cur_spoke = 1U; /* Skip spoke 0 (r = 1 -> integer 1) in Copy 0 */
-        s->copy_entered = false;
+        s->emit_top = 0ULL;
+        s->emit_tmask = s->l2[0];
+        s->emit_g = 0ULL;
+        s->emit_gmask = 0ULL;
+        emit_ops += 1ULL;
     }
 
-    const uint32_t * restrict spokes = s->wheel.spokes;
-    const uint32_t * restrict rem_to_spoke = s->rem_to_spoke;
-    const uint32_t phi_B = s->wheel.phi_B;
-    uint64_t * restrict stamp = s->stamp;
+    const uint64_t * restrict l0 = s->l0;
+    const uint64_t * restrict l1 = s->l1;
+    const uint64_t * restrict l2 = s->l2;
+    const uint32_t * restrict super_spokes = s->super_spokes;
     uint64_t * restrict out_buf = s->out_buf;
-    const uint64_t limit = s->limit;
-    const uint64_t sqrt_n = s->sqrt_n;
-    const uint64_t last_c = s->total_copies - 1ULL;
-    const uint64_t B64 = s->B64;
-    const uint64_t inv_B = s->inv_B;
-    const uint32_t dir_shift = s->dir_shift;
-    const uint32_t dir_mask = s->dir_mask;
-    const uint32_t M_1 = s->M_1;
+    const uint32_t W_unit = s->W_unit;
+    const uint64_t B_w = s->B_w;
 
-    size_t out_len = s->out_len;
-    uint64_t loc_open_checked = 0ULL;
-    uint64_t loc_primes = 0ULL;
-    uint64_t loc_strikes = 0ULL;
-    uint64_t loc_advanced = 0ULL;
-    uint64_t loc_retired = 0ULL;
-    uint64_t loc_dir_ops = 0ULL;
-    uint64_t loc_drain_ops = 0ULL;
-    uint64_t loc_sweep_ops = 0ULL;
-    uint64_t loc_emit_ops = 0ULL;
-    uint64_t loc_mult_ops = 0ULL;
+    uint64_t top = s->emit_top;
+    uint64_t tmask = s->emit_tmask;
+    uint64_t g = s->emit_g;
+    uint64_t gmask = s->emit_gmask;
+    uint64_t primes_added = 0ULL;
 
-    while (s->cur_c < s->total_copies && out_len < SIEVE_SLAB_CAP) {
-        uint64_t c = s->cur_c;
-        uint32_t m1 = (uint32_t)(c >> dir_shift);
-        uint32_t m2 = (uint32_t)c & dir_mask;
-
-        uint64_t raw_gen = (c - (uint64_t)s->gen_epoch_offset) + 1ULL;
-        if (__builtin_expect(raw_gen >= (uint64_t)UINT32_MAX, 0)) {
-            memset(stamp, 0, (size_t)phi_B * sizeof(uint64_t));
-            s->stats.wheel_build_ops += (uint64_t)phi_B;
-            s->gen_epoch_offset = (uint32_t)c;
-            raw_gen = 1ULL;
-        }
-        uint32_t gen = (uint32_t)raw_gen;
-
-        if (!s->copy_entered) {
-            s->copy_entered = true;
-            loc_dir_ops += 3ULL;
-            uint32_t pid = s->macro_dir[m1];
-            if (pid != 0U) {
-                uint32_t *slot = &s->page_pool[(size_t)pid * M_1 + m2];
-                uint32_t wid = *slot;
-                *slot = 0U;
-                loc_dir_ops += 2ULL;
-
-                MultWalk *arena = s->arena;
-                uint64_t drain_steps = 0ULL;
-                uint64_t gen_hi = (uint64_t)gen << 32U;
-                while (wid != 0U) {
-                    MultWalk *w = &arena[wid];
-                    uint32_t next_wid = w->next_in_bucket;
-                    if (next_wid != 0U) {
-                        __builtin_prefetch(&arena[next_wid], 0, 1);
-                    }
-                    uint32_t sp = w->spoke_idx;
-                    if (__builtin_expect((uint32_t)(stamp[sp] >> 32U) == gen, 0)) {
-                        s->stats.wasted_hits += 1ULL;
-                    }
-                    stamp[sp] = gen_hi | (uint64_t)wid;
-                    wid = next_wid;
-                    drain_steps += 1ULL;
+    while ((out_len + 64U) <= SIEVE_SLAB_CAP) {
+        while (gmask == 0ULL) {
+            while (tmask == 0ULL) {
+                top++;
+                if (top >= s->num_l2_words) {
+                    s->emit_top = top;
+                    s->emit_tmask = 0ULL;
+                    s->emit_gmask = 0ULL;
+                    s->done = true;
+                    goto finish;
                 }
-                loc_drain_ops += drain_steps * 4ULL;
+                tmask = l2[top];
+                emit_ops += 1ULL;
             }
+            uint32_t gb = (uint32_t)__builtin_ctzll(tmask);
+            tmask &= (tmask - 1ULL);
+            g = (top << 6U) | (uint64_t)gb;
+            gmask = l1[g];
+            emit_ops += 2ULL;
         }
 
-        uint64_t c_base = c * B64;
-        uint32_t idx = s->cur_spoke;
-        bool reached_limit = false;
+        uint32_t wb = (uint32_t)__builtin_ctzll(gmask);
+        gmask &= (gmask - 1ULL);
+        uint64_t w = (g << 6U) | (uint64_t)wb;
+        uint64_t bits = l0[w];
+        assert(bits != 0ULL);
 
-        while (idx < phi_B && out_len < SIEVE_SLAB_CAP) {
-            uint64_t x = c_base + (uint64_t)spokes[idx];
-            if (__builtin_expect(c == last_c && x > limit, 0)) {
-                reached_limit = true;
-                break;
-            }
-            uint64_t st = stamp[idx];
-            idx++;
+        uint64_t super_c = w / (uint64_t)W_unit;
+        uint32_t rem_w = (uint32_t)(w - super_c * (uint64_t)W_unit);
+        uint64_t word_base = super_c * B_w;
+        const uint32_t * restrict w_spokes = &super_spokes[(size_t)rem_w << 6U];
+        emit_ops += 3ULL;
 
-            loc_open_checked += 1ULL;
-            loc_sweep_ops += 4ULL;
-
-            if ((uint32_t)(st >> 32U) != gen) {
-                /* x is PRIME */
-                out_buf[out_len++] = x;
-                loc_primes += 1ULL;
-                loc_emit_ops += 2ULL;
-
-                if (__builtin_expect(!s->sentinel_recorded, 0)) {
-                    if (__builtin_expect(s->P_count == 0U, 0)) {
-                        s->P0 = x;
-                        s->max_mult = limit / x;
-                        loc_emit_ops += 2ULL;
-                    }
-                    uint32_t q_idx = append_prime_P(s, x, &loc_emit_ops);
-                    if (x > s->max_mult) {
-                        s->sentinel_recorded = true;
-                    } else if (x <= sqrt_n) {
-                        s->stats.prime_walks_spawned += 1ULL;
-                        uint32_t wid = alloc_walk_fast(s, &loc_mult_ops);
-                        MultWalk *w = &s->arena[wid];
-                        w->m = x;
-                        w->cur_idx = q_idx;
-                        w->meta = WALK_META_PACK(1U, q_idx);
-                        park_walk_fast(
-                            s, wid, x * x, c, gen, B64, inv_B, rem_to_spoke,
-                            dir_shift, dir_mask, M_1, &loc_drain_ops, &loc_mult_ops
-                        );
-                    }
-                }
-            } else {
-                /* x is COMPOSITE struck uniquely by walk `wid` */
-                loc_strikes += 1ULL;
-                uint32_t wid = (uint32_t)st;
-                MultWalk *w = &s->arena[wid];
-                uint64_t wm = w->m;
-                uint32_t cur_k = w->cur_idx;
-                uint32_t meta = w->meta;
-                bool is_p = WALK_META_IS_P(meta);
-                uint32_t wspf = WALK_META_SPF(meta);
-                uint32_t spf_of_x = is_p ? wspf : cur_k;
-                loc_mult_ops += 3ULL;
-
-                if (__builtin_expect(x <= s->max_mult, 0)) {
-                    s->stats.comp_walks_spawned += 1ULL;
-                    uint32_t child_id = alloc_walk_fast(s, &loc_mult_ops);
-                    MultWalk *cw = &s->arena[child_id];
-                    cw->m = x;
-                    cw->cur_idx = 0U;
-                    cw->meta = WALK_META_PACK(0U, spf_of_x);
-                    park_walk_fast(
-                        s, child_id, s->P0 * x, c, gen, B64, inv_B, rem_to_spoke,
-                        dir_shift, dir_mask, M_1, &loc_drain_ops, &loc_mult_ops
-                    );
-                }
-
-                uint32_t nk = cur_k + 1U;
-                bool can_advance = false;
-                uint64_t next_target = 0ULL;
-                if ((is_p || nk <= wspf) && nk < s->P_count) {
-                    u128 prod = (u128)s->P[nk] * (u128)wm;
-                    loc_mult_ops += 3ULL;
-                    if (prod <= (u128)limit) {
-                        can_advance = true;
-                        next_target = (uint64_t)prod;
-                    }
-                }
-                if (can_advance) {
-                    loc_advanced += 1ULL;
-                    s->arena[wid].cur_idx = nk;
-                    park_walk_fast(
-                        s, wid, next_target, c, gen, B64, inv_B, rem_to_spoke,
-                        dir_shift, dir_mask, M_1, &loc_drain_ops, &loc_mult_ops
-                    );
-                } else {
-                    loc_retired += 1ULL;
-                    loc_mult_ops += 2ULL;
-                    s->arena[wid].next_in_bucket = s->free_walk_head;
-                    s->free_walk_head = wid;
-                    assert(s->active_walks > 0ULL);
-                    s->active_walks -= 1ULL;
-                }
-            }
-        }
-
-        if (reached_limit) {
-            uint32_t pid = s->macro_dir[m1];
-            if (pid != 0U) {
-                recycle_micro_page(s, m1, pid);
-            }
-            s->done = true;
-            break;
-        }
-
-        if (idx < phi_B) {
-            s->cur_spoke = idx;
-            break;
-        }
-
-        if (m2 == dir_mask || c == last_c) {
-            uint32_t pid = s->macro_dir[m1];
-            if (pid != 0U) {
-                recycle_micro_page(s, m1, pid);
-            }
-        }
-        s->cur_c = c + 1ULL;
-        s->cur_spoke = 0U;
-        s->copy_entered = false;
-        if (s->cur_c >= s->total_copies) {
-            s->done = true;
+        while (bits != 0ULL) {
+            uint32_t b = (uint32_t)__builtin_ctzll(bits);
+            out_buf[out_len++] = word_base + (uint64_t)w_spokes[b];
+            bits &= (bits - 1ULL);
+            primes_added += 1ULL;
+            emit_ops += 3ULL;
         }
     }
 
+    s->emit_top = top;
+    s->emit_tmask = tmask;
+    s->emit_g = g;
+    s->emit_gmask = gmask;
+
+finish:
     s->out_len = out_len;
-    s->stats.open_leaves_checked += loc_open_checked;
-    s->stats.primes_emitted += loc_primes;
-    s->stats.composite_strikes += loc_strikes;
-    s->stats.mult_walks_advanced += loc_advanced;
-    s->stats.mult_walks_retired += loc_retired;
-    s->stats.dir_manage_ops += loc_dir_ops;
-    s->stats.bucket_drain_ops += loc_drain_ops;
-    s->stats.open_sweep_ops += loc_sweep_ops;
-    s->stats.prime_emit_ops += loc_emit_ops;
-    s->stats.mult_transition_ops += loc_mult_ops;
+    s->stats.primes_emitted += primes_added;
+    s->stats.ops_prime_emit += emit_ops;
 }
 
-sieve_status sieve_create_with_max_wheel(uint64_t limit, uint64_t max_wheel_B, sieve **out) {
+sieve_status sieve_create_configured(
+    uint64_t limit, uint64_t max_wheel_B, int32_t max_templates, sieve **out
+) {
     if (!out) {
         return SIEVE_ERROR;
     }
@@ -515,82 +668,90 @@ sieve_status sieve_create_with_max_wheel(uint64_t limit, uint64_t max_wheel_B, s
     s->stats.wheel_phi = s->wheel.phi_B;
     s->stats.wheel_p_b = s->wheel.p_b;
 
+    if (limit <= (uint64_t)s->wheel.p_b) {
+        s->stats.ops_wheel_build = s->wheel.build_elem_ops;
+        *out = s;
+        return SIEVE_OK;
+    }
+
+    uint32_t k_align = 1U;
+    while (((k_align * s->wheel.phi_B) & 63U) != 0U) {
+        k_align <<= 1U;
+    }
+    s->k_align = k_align;
+    s->phi_w = k_align * s->wheel.phi_B;
+    s->W_unit = s->phi_w >> 6U;
+    s->B_w = (uint64_t)k_align * s->B64;
+    s->stats.word_unit = s->W_unit;
+
     s->rem_to_spoke = (uint32_t *)malloc((size_t)s->wheel.B * sizeof(uint32_t));
-    s->stamp = (uint64_t *)calloc((size_t)s->wheel.phi_B, sizeof(uint64_t));
-    if (!s->rem_to_spoke || !s->stamp) {
+    s->le_spoke_count = (uint32_t *)malloc((size_t)s->wheel.B * sizeof(uint32_t));
+    s->super_spokes = (uint32_t *)malloc((size_t)s->phi_w * sizeof(uint32_t));
+    if (!s->rem_to_spoke || !s->le_spoke_count || !s->super_spokes) {
         sieve_destroy(s);
         return SIEVE_ERROR;
     }
+
     memset(s->rem_to_spoke, 0xFF, (size_t)s->wheel.B * sizeof(uint32_t));
     for (uint32_t i = 0U; i < s->wheel.phi_B; i++) {
         s->rem_to_spoke[s->wheel.spokes[i]] = i;
     }
-    s->stats.wheel_build_ops =
-        s->wheel.build_elem_ops + (uint64_t)s->wheel.B + (uint64_t)s->wheel.phi_B;
-
-    s->total_copies = (limit / s->B64) + 1ULL;
-    s->stats.repeat_copies = s->total_copies;
-
-    uint64_t sqrt_C = isqrt64(s->total_copies);
-    if (sqrt_C * sqrt_C < s->total_copies) {
-        sqrt_C += 1ULL;
+    uint32_t cnt = 0U;
+    for (uint32_t r = 0U; r < s->wheel.B; r++) {
+        if (s->rem_to_spoke[r] != UINT32_MAX) {
+            cnt++;
+        }
+        s->le_spoke_count[r] = cnt;
     }
-    uint32_t shift = 0U;
-    while ((1ULL << shift) < sqrt_C) {
-        shift++;
+    for (uint32_t a = 0U; a < k_align; a++) {
+        uint32_t base = a * s->wheel.B;
+        for (uint32_t j = 0U; j < s->wheel.phi_B; j++) {
+            s->super_spokes[a * s->wheel.phi_B + j] = base + s->wheel.spokes[j];
+        }
     }
-    s->dir_shift = shift;
-    s->M_1 = 1U << shift;
-    s->dir_mask = s->M_1 - 1U;
-    s->stats.macro_blocks = s->M_1;
 
-    uint64_t needed_macros = ((s->total_copies + (uint64_t)s->M_1 - 1ULL) >> shift);
-    uint32_t macro_len = (uint32_t)((needed_macros > (uint64_t)s->M_1) ? needed_macros : (uint64_t)s->M_1);
+    s->stats.ops_wheel_build =
+        s->wheel.build_elem_ops + (uint64_t)s->wheel.B * 2ULL + (uint64_t)s->phi_w;
 
-    s->macro_dir = (uint32_t *)calloc((size_t)macro_len, sizeof(uint32_t));
-    s->page_pool_cap = macro_len + 1U;
-    s->page_pool = (uint32_t *)malloc((size_t)s->page_pool_cap * (size_t)s->M_1 * sizeof(uint32_t));
-    s->page_next_free = (uint32_t *)calloc((size_t)s->page_pool_cap, sizeof(uint32_t));
-    s->fresh_page_top = 1U;
-    if (!s->macro_dir || !s->page_pool || !s->page_next_free) {
+    uint64_t c_lim = 0ULL;
+    uint32_t r_lim = 0U;
+    fast_divmod_B(s->B64, s->inv_B, limit, &c_lim, &r_lim);
+    s->total_spokes = c_lim * (uint64_t)s->wheel.phi_B + (uint64_t)s->le_spoke_count[r_lim];
+    s->num_l0_words = (s->total_spokes + 63ULL) >> 6U;
+    if (s->num_l0_words == 0ULL) {
+        s->num_l0_words = 1ULL;
+    }
+    s->num_l1_words = (s->num_l0_words + 63ULL) >> 6U;
+    s->num_l2_words = (s->num_l1_words + 63ULL) >> 6U;
+
+    s->stats.total_spokes = s->total_spokes;
+    s->stats.l0_words = s->num_l0_words;
+    s->stats.l1_words = s->num_l1_words;
+    s->stats.l2_words = s->num_l2_words;
+
+    s->l0 = (uint64_t *)malloc((size_t)s->num_l0_words * sizeof(uint64_t));
+    s->l1 = (uint64_t *)calloc((size_t)s->num_l1_words, sizeof(uint64_t));
+    s->l2 = (uint64_t *)calloc((size_t)s->num_l2_words, sizeof(uint64_t));
+    if (!s->l0 || !s->l1 || !s->l2) {
         sieve_destroy(s);
         return SIEVE_ERROR;
     }
-    s->stats.dir_manage_ops += (uint64_t)macro_len;
 
-    uint64_t next_p_est = (uint64_t)s->wheel.p_b + 2ULL;
-    uint64_t max_m = limit / next_p_est;
-    uint32_t init_P_cap = 64U;
-    if (max_m >= 17ULL) {
-        double est_pi = 1.28 * (double)max_m / log((double)max_m) + 32.0;
-        if (est_pi > (double)init_P_cap && est_pi < (double)(UINT32_MAX / 2U)) {
-            init_P_cap = (uint32_t)est_pi;
-        }
-    }
-    s->P_cap = init_P_cap;
-    s->P = (uint64_t *)malloc((size_t)s->P_cap * sizeof(uint64_t));
+    s->stats.graph_bytes =
+        ((size_t)s->num_l0_words + (size_t)s->num_l1_words + (size_t)s->num_l2_words) * sizeof(uint64_t) +
+        ((size_t)s->wheel.B * 2U + (size_t)s->phi_w + (size_t)s->wheel.phi_B) * sizeof(uint32_t);
 
-    uint32_t init_arena_cap = 64U;
-    if (max_m >= next_p_est) {
-        double est_walks = ((double)s->wheel.phi_B / (double)s->wheel.B) * (double)max_m * 0.65 + 64.0;
-        if (est_walks > (double)init_arena_cap && est_walks < (double)(UINT32_MAX / 2U)) {
-            init_arena_cap = (uint32_t)est_walks;
-        }
-    }
-    s->arena_cap = init_arena_cap;
-    s->arena = (MultWalk *)malloc((size_t)s->arena_cap * sizeof(MultWalk));
-    s->arena_len = 1U;
-
-    if (!s->P || !s->arena) {
+    if (!build_and_purge_graph(s, max_templates)) {
         sieve_destroy(s);
         return SIEVE_ERROR;
     }
+
     *out = s;
     return SIEVE_OK;
 }
 
 sieve_status sieve_create(uint64_t limit, sieve **out) {
-    return sieve_create_with_max_wheel(limit, DEFAULT_WHEEL_CAP, out);
+    return sieve_create_configured(limit, DEFAULT_WHEEL_CAP, -1, out);
 }
 
 size_t sieve_next_slab(sieve *it, const uint64_t **primes_out) {
@@ -616,19 +777,52 @@ sieve_status sieve_next(sieve *it, uint64_t *prime_out) {
     return SIEVE_OK;
 }
 
+bool sieve_verify_gap_hierarchy(const sieve *it) {
+    if (!it || it->limit <= (uint64_t)it->wheel.p_b) {
+        return true;
+    }
+    for (uint64_t g = 0ULL; g < it->num_l1_words; g++) {
+        uint64_t expected_g = 0ULL;
+        uint64_t w_lo = g << 6U;
+        uint64_t w_hi = w_lo + 64ULL;
+        if (w_hi > it->num_l0_words) {
+            w_hi = it->num_l0_words;
+        }
+        for (uint64_t w = w_lo; w < w_hi; w++) {
+            if (it->l0[w] != 0ULL) {
+                expected_g |= (1ULL << (w & 63ULL));
+            }
+        }
+        if (it->l1[g] != expected_g) {
+            return false;
+        }
+    }
+    for (uint64_t top = 0ULL; top < it->num_l2_words; top++) {
+        uint64_t expected_top = 0ULL;
+        uint64_t g_lo = top << 6U;
+        uint64_t g_hi = g_lo + 64ULL;
+        if (g_hi > it->num_l1_words) {
+            g_hi = it->num_l1_words;
+        }
+        for (uint64_t g = g_lo; g < g_hi; g++) {
+            if (it->l1[g] != 0ULL) {
+                expected_top |= (1ULL << (g & 63ULL));
+            }
+        }
+        if (it->l2[top] != expected_top) {
+            return false;
+        }
+    }
+    return true;
+}
+
 SieveStats sieve_get_stats(const sieve *it) {
     SieveStats st = it->stats;
-    st.peak_active_pages = it->peak_pages;
-    st.active_pages_end = it->active_pages;
-    st.peak_active_walks = it->peak_walks;
-    st.active_walks_end = it->active_walks;
     st.elem_ops =
-        st.wheel_build_ops +
-        st.dir_manage_ops +
-        st.bucket_drain_ops +
-        st.open_sweep_ops +
-        st.prime_emit_ops +
-        st.mult_transition_ops;
+        st.ops_wheel_build +
+        st.ops_template_paste +
+        st.ops_gap_purge +
+        st.ops_prime_emit;
     return st;
 }
 
@@ -638,11 +832,10 @@ void sieve_destroy(sieve *it) {
     }
     wheel_compiled_free(&it->wheel);
     free(it->rem_to_spoke);
-    free(it->stamp);
-    free(it->macro_dir);
-    free(it->page_pool);
-    free(it->page_next_free);
-    free(it->P);
-    free(it->arena);
+    free(it->le_spoke_count);
+    free(it->super_spokes);
+    free(it->l0);
+    free(it->l1);
+    free(it->l2);
     free(it);
 }

@@ -10,11 +10,22 @@ extern "C" {
 #endif
 
 /*
- * poc5: Clean-Sheet Theta(n / log log n) Persistent Wheel-DAG + Bengelloun Sieve
+ * poc7: Persistent Wheel-DAG + Word-Aligned Copy-Paste + Hierarchical Optimal Gap Purging
  *
- * Preserves the exact `bench_sieve.c` streaming API (`sieve_create` / `sieve_next`
- * / `sieve_destroy`) alongside zero-copy slab enumeration and exact Word-RAM
- * elementary operation telemetry (`SieveStats`).
+ * Keeps optimal gap purging active across the entire [0, n] domain via a 3-level
+ * 64-ary coalescing summary graph (L0 64-spoke leaves -> L1 4,096-spoke internal
+ * nodes -> L2 262,144-spoke super-blocks):
+ *   1. Persistent WheelDag builds W_2 -> ... -> W_{p_b} (B <= floor(sqrt(n))) with
+ *      exact seam Gap coalescing.
+ *   2. Word-aligned periodic templates copy-paste bulk eliminations for small primes
+ *      above p_b across L0 in L1-cache slices while collapsing any emptied L0/L1
+ *      subtrees into Gaps immediately.
+ *   3. Post-template primes p <= sqrt(n) walk ONLY unpurged Open multipliers m in
+ *      [p, floor(n/p)] high-to-low via L2 -> L1 -> L0 (skipping all purged Gaps and
+ *      collapsed subtrees in O(1)), purging p * m once (wasted_hits == 0) and
+ *      propagating newly emptied L0/L1 subtrees upward into parent Gaps on the spot.
+ *   4. Prime emission walks ONLY surviving 1 bits via L2 -> L1 -> L0 ctzll in
+ *      O(pi(n)) = O(n / log n) operations with zero visits to dead slots or dead words.
  */
 
 typedef struct sieve sieve;
@@ -30,29 +41,29 @@ typedef struct SieveStats {
     uint32_t wheel_B;
     uint32_t wheel_phi;
     uint32_t wheel_p_b;
-    uint64_t repeat_copies;        /* C = floor(n / B) + 1                     */
-    uint32_t macro_blocks;         /* M_1 = power-of-2 >= ceil(sqrt(C))        */
-    uint32_t peak_active_pages;    /* Peak materialized micro-pages (<= M_1)   */
-    uint32_t active_pages_end;     /* Live micro-pages at current cursor       */
-    uint64_t primes_emitted;       /* Total primes <= n emitted                */
-    uint64_t open_leaves_checked;  /* Shared W_{p_b} Open spokes visited (> 1) */
-    uint64_t composite_strikes;    /* Unique-SPF composite hits                */
-    uint64_t wasted_hits;          /* Duplicate strikes on same target (== 0!) */
-    uint64_t prime_walks_spawned;  /* PrimeWalks spawned (only p <= sqrt(n))   */
-    uint64_t comp_walks_spawned;   /* CompositeWalks spawned (m <= n / P[0])   */
-    uint64_t mult_walks_advanced;  /* Total P[k] -> P[k + 1] transitions       */
-    uint64_t mult_walks_retired;   /* Total walk retirements to free-list      */
-    uint64_t peak_active_walks;    /* Peak simultaneously active walks         */
-    uint64_t active_walks_end;     /* Live walks at current cursor             */
+    uint32_t word_unit;            /* W_unit words per word-aligned super-period */
+    uint32_t template_primes;      /* Number of periodic word-template primes    */
+    uint32_t p_template_max;       /* Highest prime copy-pasted via word template*/
 
-    /* Honest Word-RAM elementary operation breakdown (zero hidden loops) */
-    uint64_t wheel_build_ops;      /* WheelDag build + flatten + stamp[] init  */
-    uint64_t dir_manage_ops;       /* 2-level Repeat directory init & page ops */
-    uint64_t bucket_drain_ops;     /* Copy-entry bucket -> stamp[] ops         */
-    uint64_t open_sweep_ops;       /* Spoke sweep + stamp[s] generation checks */
-    uint64_t prime_emit_ops;       /* Prime emission + dense P[] append ops    */
-    uint64_t mult_transition_ops;  /* Walk alloc/park/advance/retire ops       */
-    uint64_t elem_ops;             /* Exact sum of all 6 Word-RAM op counters  */
+    uint64_t total_spokes;         /* Total W_{p_b} Open spokes in [1, n]        */
+    uint64_t l0_words;             /* 64-spoke leaf words                        */
+    uint64_t l1_words;             /* 4,096-spoke summary words                  */
+    uint64_t l2_words;             /* 262,144-spoke root summary words           */
+    size_t   graph_bytes;          /* Total RAM of L0 + L1 + L2 + wheel tables   */
+
+    uint64_t primes_emitted;       /* Total primes <= n emitted                  */
+    uint64_t template_strikes_est; /* Composites purged in bulk by templates     */
+    uint64_t individual_purges;    /* Exact unique-SPF purges above p_tpl_max    */
+    uint64_t wasted_hits;          /* Duplicate strikes on already-purged bit (0)*/
+    uint64_t l0_gaps_collapsed;    /* 64-spoke leaves collapsed into all-Gap     */
+    uint64_t l1_gaps_collapsed;    /* 4,096-spoke nodes collapsed into all-Gap   */
+
+    /* Honest Word-RAM elementary operation counters */
+    uint64_t ops_wheel_build;      /* Persistent WheelDag + lookup table build   */
+    uint64_t ops_template_paste;   /* Template build + L1-sliced word copy-paste */
+    uint64_t ops_gap_purge;        /* Multiplier tree walk + p*m purge + collapse*/
+    uint64_t ops_prime_emit;       /* L2 -> L1 -> L0 gap-skipping prime readout  */
+    uint64_t elem_ops;             /* Exact sum of all 4 Word-RAM op counters    */
 } SieveStats;
 
 /* Standard streaming API (100% compatible with untouched bench_sieve.c) */
@@ -60,10 +71,13 @@ sieve_status sieve_create(uint64_t limit, sieve **out);
 sieve_status sieve_next(sieve *it, uint64_t *prime_out);
 void         sieve_destroy(sieve *it);
 
-/* Extended poc5 configuration, zero-copy slab pull, and telemetry */
-sieve_status sieve_create_with_max_wheel(uint64_t limit, uint64_t max_wheel_B, sieve **out);
+/* Extended configuration (for ablations/tests), slab pull, and invariant checks */
+sieve_status sieve_create_configured(
+    uint64_t limit, uint64_t max_wheel_B, int32_t max_templates, sieve **out
+);
 size_t       sieve_next_slab(sieve *it, const uint64_t **primes_out);
 SieveStats   sieve_get_stats(const sieve *it);
+bool         sieve_verify_gap_hierarchy(const sieve *it);
 
 #ifdef __cplusplus
 }
