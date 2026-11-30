@@ -10,9 +10,10 @@ __extension__ typedef unsigned __int128 u128;
 typedef uint32_t NodeId;
 
 enum {
-    DAG_EMPTY_ID = 0u,
-    DAG_ZERO_ID  = 1u,
-    DAG_ONE1_ID  = 2u
+    DAG_EMPTY_ID   = 0u,
+    DAG_ZERO_ID    = 1u,
+    DAG_ONE1_ID    = 2u,
+    DAG_MAX_FANOUT = 64u
 };
 
 typedef enum {
@@ -27,11 +28,32 @@ typedef struct {
     NodeId   left;
     NodeId   right;
     NodeId   next_hash;
+    uint32_t jump_idx;
     uint8_t  kind;
     uint8_t  starts_one;
     uint8_t  ends_one;
-    uint8_t  reserved;
+    uint8_t  jump_built_depth;
 } DagNode;
+
+/* Multi-level compressed upper-DAG jump descriptor (fanout <= 64 = word scale) */
+typedef struct {
+    NodeId  orig_branch;
+    NodeId  orig_left;
+    NodeId  orig_right;
+    uint8_t left_ref;   /* < DAG_MAX_FANOUT: children[ref]; >= DAG_MAX_FANOUT: temp[ref - 64] */
+    uint8_t right_ref;
+} DagJumpInternal;
+
+typedef struct {
+    NodeId          root_branch;
+    uint8_t         fanout;
+    uint8_t         internal_count;
+    bool            equal_spans;
+    u128            uniform_child_span;
+    NodeId          children[DAG_MAX_FANOUT];
+    u128            cum_end[DAG_MAX_FANOUT];
+    DagJumpInternal internals[DAG_MAX_FANOUT];
+} DagJumpDesc;
 
 typedef struct {
     bool     fault_phase_wrap_off_by_one;
@@ -61,6 +83,8 @@ typedef struct {
     uint64_t mul_zipper_ops;
     uint64_t hash_probes;
     uint64_t seam_spine_steps;
+    uint64_t jump_descs_built;
+    uint64_t jump_build_steps;
 } DagStats;
 
 typedef enum {
@@ -90,6 +114,17 @@ typedef struct {
     size_t          memo_count;
     size_t          memo_cap;
 
+    DagJumpDesc    *jumps;
+    size_t          jump_count;
+    size_t          jump_cap;
+
+    /* Stage 2 upper-path jump depth:
+     *   0 = dynamic word-scale D(n) = clamp(floor(log2(log2(n))), 3, 6) -> B(n) = Theta(log n)
+     *   1 = pure 2-way Stage 1 baseline (no compressed jumps)
+     *   2..6 = fixed fanout B = 2^D (4, 8, 16, 32, 64) */
+    unsigned        upper_jump_depth;
+    uint64_t        min_jump_span;
+
     DagFaultConfig  faults;
     DagStats        stats;
 } DagArena;
@@ -103,6 +138,13 @@ void      dag_free_mem(void *ptr);
 
 uint64_t  dag_total_elementary_ops(const DagStats *s);
 size_t    dag_arena_memory_bytes(const DagArena *arena);
+unsigned  dag_choose_jump_depth(const DagArena *arena, uint64_t limit_n);
+DagStatus dag_get_or_build_jump(
+    DagArena *arena,
+    NodeId    branch_id,
+    unsigned  target_depth,
+    uint32_t *out_jump_idx
+);
 
 /* Canonical Node Interning & Seam Merging */
 DagStatus dag_intern_one(DagArena *arena, u128 span, NodeId *out_id);
@@ -144,9 +186,9 @@ DagStatus dag_audit_wheel(
 /* Lazy Multi-Stage Logical Wheel (supports > 2^64 periods such as 53#) */
 typedef struct {
     DagArena *arena;
-    NodeId    base_root;      /* Starts at G_2 */
-    uint64_t  primes[64];     /* Extending primes >= 3 */
-    NodeId    stage_roots[64];/* Lazy unforced repeat roots */
+    NodeId    base_root;
+    uint64_t  primes[64];
+    NodeId    stage_roots[64];
     size_t    stage_count;
     u128      period;
 } LazyWheel;

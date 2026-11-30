@@ -70,13 +70,143 @@ uint64_t dag_total_elementary_ops(const DagStats *s) {
          + s->promise_frame_ops
          + s->mul_zipper_ops
          + s->hash_probes
-         + s->seam_spine_steps;
+         + s->seam_spine_steps
+         + s->jump_build_steps;
 }
 
 size_t dag_arena_memory_bytes(const DagArena *arena) {
     return arena->node_cap * sizeof(DagNode)
          + arena->bucket_cap * sizeof(NodeId)
-         + arena->memo_cap * sizeof(DagMemoEntry);
+         + arena->memo_cap * sizeof(DagMemoEntry)
+         + arena->jump_cap * sizeof(DagJumpDesc);
+}
+
+/* Chooses word-scale upper jump depth D(n) so B(n) = 2^{D(n)} = Theta(log n):
+ *   log2(n) in [0..15]  -> D=3 (B=8)
+ *   log2(n) in [16..19] -> D=4 (B=16)
+ *   log2(n) in [20..35] -> D=5 (B=32)
+ *   log2(n) >= 36       -> D=6 (B=64) */
+unsigned dag_choose_jump_depth(const DagArena *arena, uint64_t limit_n) {
+    if (arena->upper_jump_depth >= 1 && arena->upper_jump_depth <= 6) {
+        return arena->upper_jump_depth;
+    }
+    unsigned log2_n = 1;
+    uint64_t v = limit_n;
+    while (v > 1) {
+        v >>= 1;
+        log2_n++;
+    }
+    if (log2_n < 16) return 3;
+    if (log2_n < 20) return 4;
+    if (log2_n < 36) return 5;
+    return 6;
+}
+
+static uint8_t build_jump_rec(
+    DagArena    *arena,
+    NodeId       id,
+    unsigned     cur_depth,
+    unsigned     max_depth,
+    u128        *running_off,
+    DagJumpDesc *jd
+) {
+    arena->stats.jump_build_steps++;
+    const DagNode *nd = &arena->nodes[id];
+    if (cur_depth == max_depth || nd->kind != DAG_NODE_BRANCH) {
+        uint8_t cidx = jd->fanout++;
+        jd->children[cidx] = id;
+        *running_off += nd->span;
+        jd->cum_end[cidx] = *running_off;
+        return cidx;
+    }
+
+    NodeId left = nd->left;
+    NodeId right = nd->right;
+    uint8_t l_ref = build_jump_rec(arena, left, cur_depth + 1, max_depth, running_off, jd);
+    uint8_t r_ref = build_jump_rec(arena, right, cur_depth + 1, max_depth, running_off, jd);
+
+    uint8_t iidx = jd->internal_count++;
+    jd->internals[iidx].orig_branch = id;
+    jd->internals[iidx].orig_left = left;
+    jd->internals[iidx].orig_right = right;
+    jd->internals[iidx].left_ref = l_ref;
+    jd->internals[iidx].right_ref = r_ref;
+    return (uint8_t)(DAG_MAX_FANOUT + iidx);
+}
+
+DagStatus dag_get_or_build_jump(
+    DagArena *arena,
+    NodeId    branch_id,
+    unsigned  target_depth,
+    uint32_t *out_jump_idx
+) {
+    if (target_depth <= 1) {
+        *out_jump_idx = 0;
+        return DAG_OK;
+    }
+    if (target_depth > 6) {
+        target_depth = 6;
+    }
+
+    uint64_t min_sp = arena->min_jump_span;
+    uint64_t depth_min = (target_depth <= 5) ? 32ULL : 128ULL;
+    if (min_sp < depth_min) {
+        min_sp = depth_min;
+    }
+
+    const DagNode *nd = &arena->nodes[branch_id];
+    if (nd->kind != DAG_NODE_BRANCH || nd->span < (u128)min_sp) {
+        *out_jump_idx = 0;
+        return DAG_OK;
+    }
+    if (nd->jump_idx != 0 && nd->jump_built_depth == (uint8_t)target_depth) {
+        *out_jump_idx = nd->jump_idx;
+        return DAG_OK;
+    }
+
+    if (arena->jump_count + 1 >= arena->jump_cap) {
+        size_t ncap = (arena->jump_cap == 0) ? 256 : (arena->jump_cap * 2);
+        DagJumpDesc *nj = (DagJumpDesc *)dag_malloc(arena, ncap * sizeof(DagJumpDesc));
+        if (nj == NULL) {
+            return DAG_ERR_OOM;
+        }
+        if (arena->jump_cap > 0) {
+            memcpy(nj, arena->jumps, (arena->jump_count + 1) * sizeof(DagJumpDesc));
+        } else {
+            memset(&nj[0], 0, sizeof(DagJumpDesc));
+        }
+        dag_free_mem(arena->jumps);
+        arena->jumps = nj;
+        arena->jump_cap = ncap;
+    }
+
+    uint32_t jidx = (uint32_t)(++arena->jump_count);
+    DagJumpDesc *jd = &arena->jumps[jidx];
+    jd->root_branch = branch_id;
+    jd->fanout = 0;
+    jd->internal_count = 0;
+
+    u128 running_off = 0;
+    (void)build_jump_rec(arena, branch_id, 0, target_depth, &running_off, jd);
+
+    u128 first_span = jd->cum_end[0];
+    bool eq = (first_span > 0);
+    for (uint8_t j = 1; j < jd->fanout; j++) {
+        u128 sp = jd->cum_end[j] - jd->cum_end[j - 1];
+        if (sp != first_span) {
+            eq = false;
+            break;
+        }
+    }
+    jd->equal_spans = eq;
+    jd->uniform_child_span = eq ? first_span : (u128)0;
+
+    arena->nodes[branch_id].jump_idx = jidx;
+    arena->nodes[branch_id].jump_built_depth = (uint8_t)target_depth;
+    arena->stats.jump_descs_built++;
+
+    *out_jump_idx = jidx;
+    return DAG_OK;
 }
 
 static DagStatus dag_rehash_buckets(DagArena *arena, size_t new_bucket_cap) {
@@ -153,6 +283,8 @@ DagStatus dag_arena_init(DagArena *arena, size_t initial_node_cap, const DagFaul
     if (faults != NULL) {
         arena->faults = *faults;
     }
+    arena->upper_jump_depth = 0; /* Auto word-scale B(n) = Theta(log n) */
+    arena->min_jump_span = 128;
 
     size_t ncap = next_pow2(initial_node_cap < 64 ? 64 : initial_node_cap);
     size_t bcap = next_pow2(ncap * 2);
@@ -178,13 +310,11 @@ DagStatus dag_arena_init(DagArena *arena, size_t initial_node_cap, const DagFaul
     }
     arena->memo_cap = mcap;
 
-    /* Node 1: single shared unmarked 0 leaf */
     arena->nodes[DAG_ZERO_ID].kind = DAG_NODE_ZERO;
     arena->nodes[DAG_ZERO_ID].span = (u128)1;
     arena->nodes[DAG_ZERO_ID].starts_one = 0;
     arena->nodes[DAG_ZERO_ID].ends_one = 0;
 
-    /* Node 2: canonical One(1) marked leaf */
     arena->nodes[DAG_ONE1_ID].kind = DAG_NODE_ONE;
     arena->nodes[DAG_ONE1_ID].span = (u128)1;
     arena->nodes[DAG_ONE1_ID].starts_one = 1;
@@ -207,14 +337,18 @@ void dag_arena_free(DagArena *arena) {
     dag_free_mem(arena->nodes);
     dag_free_mem(arena->buckets);
     dag_free_mem(arena->memo);
+    dag_free_mem(arena->jumps);
     arena->nodes = NULL;
     arena->buckets = NULL;
     arena->memo = NULL;
+    arena->jumps = NULL;
     arena->node_cap = 0;
     arena->node_count = 0;
     arena->bucket_cap = 0;
     arena->memo_cap = 0;
     arena->memo_count = 0;
+    arena->jump_cap = 0;
+    arena->jump_count = 0;
 }
 
 DagStatus dag_intern_one(DagArena *arena, u128 span, NodeId *out_id) {
@@ -255,9 +389,10 @@ DagStatus dag_intern_one(DagArena *arena, u128 span, NodeId *out_id) {
     nd->span = span;
     nd->left = DAG_EMPTY_ID;
     nd->right = DAG_EMPTY_ID;
+    nd->jump_idx = 0;
     nd->starts_one = 1;
     nd->ends_one = 1;
-    nd->reserved = 0;
+    nd->jump_built_depth = 0;
     nd->next_hash = arena->buckets[bidx];
     arena->buckets[bidx] = id;
     arena->stats.nodes_allocated++;
@@ -311,9 +446,10 @@ DagStatus dag_intern_branch_raw(DagArena *arena, NodeId left, NodeId right, Node
     nd->span = lspan + rspan;
     nd->left = left;
     nd->right = right;
+    nd->jump_idx = 0;
     nd->starts_one = s_one;
     nd->ends_one = e_one;
-    nd->reserved = 0;
+    nd->jump_built_depth = 0;
     nd->next_hash = arena->buckets[bidx];
     arena->buckets[bidx] = id;
     arena->stats.nodes_allocated++;
@@ -322,7 +458,6 @@ DagStatus dag_intern_branch_raw(DagArena *arena, NodeId left, NodeId right, Node
     return DAG_OK;
 }
 
-/* Peels the leftmost One(w) leaf from `id` (precondition: nodes[id].starts_one == 1). */
 static DagStatus dag_peel_left_one(DagArena *arena, NodeId id, u128 *out_width, NodeId *out_rest) {
     arena->stats.seam_spine_steps++;
     const DagNode *nd = &arena->nodes[id];
@@ -345,7 +480,6 @@ static DagStatus dag_peel_left_one(DagArena *arena, NodeId id, u128 *out_width, 
     return dag_intern_branch_raw(arena, left_rest, orig_right, out_rest);
 }
 
-/* Adds `extra_w` to the rightmost One(w) leaf of `id` (precondition: nodes[id].ends_one == 1). */
 static DagStatus dag_add_right_one(DagArena *arena, NodeId id, u128 extra_w, NodeId *out_merged) {
     arena->stats.seam_spine_steps++;
     const DagNode *nd = &arena->nodes[id];
@@ -379,13 +513,11 @@ DagStatus dag_seam_join(DagArena *arena, NodeId left, NodeId right, NodeId *out_
     const DagNode *ln = &arena->nodes[left];
     const DagNode *rn = &arena->nodes[right];
 
-    /* Direct full-branch collapse when both children are One leaves */
     if (ln->kind == DAG_NODE_ONE && rn->kind == DAG_NODE_ONE) {
         arena->stats.one_merges++;
         return dag_intern_one(arena, ln->span + rn->span, out_id);
     }
 
-    /* Cross-branch seam merge when left ends with One and right starts with One */
     if (ln->ends_one && rn->starts_one) {
         u128 peeled_w = 0;
         NodeId right_rest = DAG_EMPTY_ID;
@@ -443,7 +575,6 @@ static DagStatus dag_repeat_rec(
         return st;
     }
 
-    /* Build only parent repetition branches pointing to shared `child` roots (0 children visited). */
     st = dag_intern_branch_raw(arena, left_id, right_id, out_id);
     if (st != DAG_OK) {
         return st;
@@ -480,7 +611,6 @@ DagStatus dag_crop_prefix(DagArena *arena, NodeId root, u128 prefix_len, NodeId 
     if (nd->kind == DAG_NODE_ONE) {
         return dag_intern_one(arena, prefix_len, out_id);
     }
-    /* DAG_NODE_BRANCH (since prefix_len < span and span > 1) */
     NodeId left = nd->left;
     NodeId right = nd->right;
     u128 lspan = arena->nodes[left].span;
@@ -632,7 +762,6 @@ DagStatus dag_apply_periodic_promise(
     const DagNode *nd = &arena->nodes[node_id];
     u128 span = nd->span;
 
-    /* Miss: next hit lies past this branch's entire span (0 clones, 0 descent) */
     if (phase >= span) {
         arena->stats.promise_branch_skips++;
         *out_id = node_id;
@@ -646,7 +775,6 @@ DagStatus dag_apply_periodic_promise(
         return DAG_OK;
     }
 
-    /* Already-marked 1 leaf of width w: advance past w with 0 clones */
     if (nd->kind == DAG_NODE_ONE) {
         arena->stats.promise_marked_hits++;
         *out_id = node_id;
@@ -657,7 +785,6 @@ DagStatus dag_apply_periodic_promise(
         return DAG_OK;
     }
 
-    /* Unmarked 0 leaf (span == 1, phase == 0): flip 0 -> 1 */
     if (nd->kind == DAG_NODE_ZERO) {
         arena->stats.zero_to_one_flips++;
         *out_id = DAG_ONE1_ID;
@@ -671,7 +798,6 @@ DagStatus dag_apply_periodic_promise(
         return DAG_OK;
     }
 
-    /* Branch node: check (node_id, prime, phase) memo cache when periodic (phase < prime) */
     bool can_memo = (phase < (u128)prime);
     if (can_memo) {
         NodeId cached = DAG_EMPTY_ID;
@@ -848,7 +974,6 @@ DagStatus dag_audit_wheel(
     size_t leaves = memo[root].leaves;
     dag_free_mem(memo);
 
-    /* Check exact palindromic run symmetry on 1 .. M-1 */
     DagRun *runs = NULL;
     size_t run_count = 0;
     DagStatus st = dag_collect_runs(arena, root, &runs, &run_count);
@@ -888,7 +1013,6 @@ DagStatus dag_audit_wheel(
 DagStatus lazy_wheel_init(LazyWheel *lw, DagArena *arena) {
     memset(lw, 0, sizeof(*lw));
     lw->arena = arena;
-    /* Build G_2 = Branch(One(1), Zero) over 0..1 */
     NodeId g2 = DAG_EMPTY_ID;
     DagStatus st = dag_seam_join(arena, DAG_ONE1_ID, DAG_ZERO_ID, &g2);
     if (st != DAG_OK) {
@@ -907,7 +1031,6 @@ DagStatus lazy_wheel_extend(LazyWheel *lw, uint64_t prime) {
                      ? lw->base_root
                      : lw->stage_roots[lw->stage_count - 1];
     NodeId next_root = DAG_EMPTY_ID;
-    /* Extends wheel across `prime` shared copies visiting ZERO children inside prev_root */
     DagStatus st = dag_repeat(lw->arena, prev_root, prime, &next_root);
     if (st != DAG_OK) {
         return st;
@@ -919,20 +1042,12 @@ DagStatus lazy_wheel_extend(LazyWheel *lw, uint64_t prime) {
     return DAG_OK;
 }
 
-/* Navigates down the lazy unforced DAG at `position` (even when period > 2^64!),
- * evaluating stage promises just-in-time ONLY along the single root-to-leaf path. */
 DagStatus lazy_wheel_query(LazyWheel *lw, u128 position, int *out_is_marked) {
-    /* Wrap position across arbitrary period boundaries via exact u128 remainder */
     u128 offset = position % lw->period;
-
-    /* Check lazy stage promises (primes[k]) + descend DAG path */
     NodeId cur = (lw->stage_count == 0)
                ? lw->base_root
                : lw->stage_roots[lw->stage_count - 1];
 
-    /* For each stage k from top down, if stage prime p_k hits `offset` (offset % p_k == 0),
-     * its lazy promise flips the target slot to 1 on the forced path; otherwise we descend
-     * down the binary repetition tree to the underlying shared G_2 leaf! */
     u128 local_off = offset;
     bool promised_hit = false;
     for (size_t s = lw->stage_count; s > 0; s--) {
@@ -940,7 +1055,6 @@ DagStatus lazy_wheel_query(LazyWheel *lw, u128 position, int *out_is_marked) {
         if ((local_off % (u128)p) == 0) {
             promised_hit = true;
         }
-        /* Navigate down the binary repetition tree of stage s-1 */
         NodeId target_child = (s >= 2) ? lw->stage_roots[s - 2] : lw->base_root;
         while (cur != target_child) {
             const DagNode *nd = &lw->arena->nodes[cur];

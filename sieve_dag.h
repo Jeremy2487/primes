@@ -39,26 +39,36 @@ typedef struct {
     PromiseId next_link;
 } SievePromise;
 
+/* Unified 2-way / B(n)-way compressed upper-DAG zipper frame */
 typedef struct {
     NodeId    orig_branch;
-    NodeId    orig_left;
-    NodeId    orig_right;
+    uint32_t  jump_idx;          /* 0 = 2-way binary, >0 = compressed B(n)-way JumpDesc */
+    uint8_t   fanout;            /* 2 or jd->fanout <= 64 */
+    uint8_t   cur_idx;           /* active child index in [0 .. fanout - 1] */
+    bool      sieve_modified;
+    bool      tmpl_modified;
+    uint64_t  forced_mask;       /* bit q set iff child q has been entered by cursor */
+
+    NodeId    bin_left;          /* used when jump_idx == 0 */
+    NodeId    bin_right;         /* used when jump_idx == 0 */
     u128      start;
-    u128      mid;
+    u128      bin_mid;           /* used when jump_idx == 0 */
     u128      end;
-    bool      in_right;
-    bool      right_forced;
-    NodeId    done_left_sieve;
-    NodeId    done_left_tmpl;
+
     u128      tmpl_entry_phase;
     bool      tmpl_phase_valid;
-    PromiseId waiting_head;
+
+    NodeId    done_sieve[DAG_MAX_FANOUT];
+    NodeId    done_tmpl[DAG_MAX_FANOUT];
+    PromiseId child_wait[DAG_MAX_FANOUT];
+    uint64_t  wait_nonempty_mask;
     PromiseId rising_head;
 } ZipFrame;
 
 typedef struct {
     DagArena     *arena;
     uint64_t      limit_n;
+    unsigned      jump_depth;
 
     /* Completed wheel templates (G_2, G_6, G_30, G_210, ...) */
     uint64_t      wheel_primes[32];
@@ -88,8 +98,9 @@ typedef struct {
     size_t        promise_count;
     size_t        promise_cap;
 
-    /* Local binary zipper stack */
-    ZipFrame      frames[128];
+    /* Local unified zipper stack (allocated in sc->frames) */
+    ZipFrame     *frames;
+    size_t        frame_cap;
     size_t        depth;
 
     /* Currently focused leaf */
@@ -122,7 +133,6 @@ typedef struct {
 DagStatus sieve_cursor_init(SieveCursor *sc, DagArena *arena, uint64_t limit_n);
 void      sieve_cursor_free(SieveCursor *sc);
 
-/* Step-by-1 cursor API (Test 2) */
 DagStatus sieve_cursor_step_one(
     SieveCursor *sc,
     uint64_t    *out_x,
@@ -138,7 +148,6 @@ void sieve_cursor_audit_right_branches(
     bool              *out_all_unforced_clean
 );
 
-/* Full-speed single-walk DAG prime sieve up to `limit_n` */
 DagStatus sieve_run(
     DagArena     *arena,
     uint64_t      limit_n,

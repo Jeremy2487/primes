@@ -80,6 +80,103 @@ static void mul_zipper_seek(
     mz->leaf_span = (uint64_t)arena->nodes[cur].span;
 }
 
+/* ---------------- Unified Multi-Way / Binary ZipFrame Helpers ---------------- */
+
+static inline NodeId zf_orig_child(const DagArena *arena, const ZipFrame *f, uint8_t q) {
+    if (f->jump_idx == 0) {
+        return (q == 0) ? f->bin_left : f->bin_right;
+    }
+    return arena->jumps[f->jump_idx].children[q];
+}
+
+static inline u128 zf_child_start(const DagArena *arena, const ZipFrame *f, uint8_t q) {
+    if (q == 0) {
+        return f->start;
+    }
+    if (f->jump_idx == 0) {
+        return f->bin_mid;
+    }
+    return f->start + arena->jumps[f->jump_idx].cum_end[q - 1];
+}
+
+static inline u128 zf_child_end(const DagArena *arena, const ZipFrame *f, uint8_t q) {
+    if (f->jump_idx == 0) {
+        return (q == 0) ? f->bin_mid : f->end;
+    }
+    return f->start + arena->jumps[f->jump_idx].cum_end[q];
+}
+
+/* O(1) arithmetic child selection across equal-span / compressed upper branches */
+static inline uint8_t zf_select_child(DagArena *arena, const ZipFrame *f, u128 hit_pos) {
+    arena->stats.promise_frame_ops++;
+    if (f->jump_idx == 0) {
+        return (hit_pos < f->bin_mid) ? 0u : 1u;
+    }
+    const DagJumpDesc *jd = &arena->jumps[f->jump_idx];
+    u128 local_off = hit_pos - f->start;
+    u128 total_sp = f->end - f->start;
+
+    /* Fast native 64-bit hardware division whenever span fits below 2^57 */
+    if (total_sp <= (u128)(UINT64_MAX >> 7)) {
+        uint64_t lo64 = (uint64_t)local_off;
+        if (jd->equal_spans) {
+            return (uint8_t)(lo64 / (uint64_t)jd->uniform_child_span);
+        }
+        uint8_t m = jd->fanout;
+        uint64_t sp64 = (uint64_t)total_sp;
+        size_t q = (size_t)((lo64 * (uint64_t)m) / sp64);
+        if (q >= (size_t)m) {
+            q = (size_t)(m - 1);
+        }
+        while (q + 1 < (size_t)m && lo64 >= (uint64_t)jd->cum_end[q]) {
+            arena->stats.promise_frame_ops++;
+            q++;
+        }
+        while (q > 0 && lo64 < (uint64_t)jd->cum_end[q - 1]) {
+            arena->stats.promise_frame_ops++;
+            q--;
+        }
+        return (uint8_t)q;
+    }
+
+    if (jd->equal_spans) {
+        return (uint8_t)(local_off / jd->uniform_child_span);
+    }
+    uint8_t m = jd->fanout;
+    size_t q = (size_t)((local_off * (u128)m) / total_sp);
+    if (q >= (size_t)m) {
+        q = (size_t)(m - 1);
+    }
+    while (q + 1 < (size_t)m && local_off >= jd->cum_end[q]) {
+        arena->stats.promise_frame_ops++;
+        q++;
+    }
+    while (q > 0 && local_off < jd->cum_end[q - 1]) {
+        arena->stats.promise_frame_ops++;
+        q--;
+    }
+    return (uint8_t)q;
+}
+
+static inline void zf_push_child_wait(SieveCursor *sc, ZipFrame *f, uint8_t q, PromiseId pid) {
+    uint64_t bit = 1ULL << q;
+    if ((f->wait_nonempty_mask & bit) == 0ULL) {
+        f->child_wait[q] = PROMISE_NONE;
+        f->wait_nonempty_mask |= bit;
+    }
+    sc->promises[pid].next_link = f->child_wait[q];
+    f->child_wait[q] = pid;
+}
+
+static inline PromiseId zf_pop_child_wait(ZipFrame *f, uint8_t q) {
+    uint64_t bit = 1ULL << q;
+    if ((f->wait_nonempty_mask & bit) == 0ULL) {
+        return PROMISE_NONE;
+    }
+    f->wait_nonempty_mask &= ~bit;
+    return f->child_wait[q];
+}
+
 /* ---------------- Dynamic Buffers inside SieveCursor ---------------- */
 
 static DagStatus sc_record_disc_prime(SieveCursor *sc, uint64_t p) {
@@ -134,19 +231,22 @@ static bool sc_find_sealed_sieve_segment(
     NodeId            *out_seg_root,
     uint64_t          *out_seg_base
 ) {
+    u128 upos = (u128)pos;
     for (size_t d = 0; d < sc->depth; d++) {
         const ZipFrame *f = &sc->frames[d];
-        if (f->in_right && (u128)pos >= f->start && (u128)pos < f->mid) {
-            *out_seg_root = f->done_left_sieve;
-            *out_seg_base = (uint64_t)f->start;
-            return true;
+        if (f->cur_idx > 0) {
+            u128 done_end = zf_child_end(sc->arena, f, (uint8_t)(f->cur_idx - 1));
+            if (upos >= f->start && upos < done_end) {
+                uint8_t q = zf_select_child(sc->arena, f, upos);
+                *out_seg_root = f->done_sieve[q];
+                *out_seg_base = (uint64_t)zf_child_start(sc->arena, f, q);
+                return true;
+            }
         }
     }
     return false;
 }
 
-/* Lazily builds/updates the persistent pre-p DAG D_{<p} over [0 .. limit_n / p]
- * when an intermediate prime p <= n^{1/3} reaches multiplier m = p^2. */
 static DagStatus sc_prepare_pre_p_dag(SieveCursor *sc, uint64_t p, NodeId *out_root) {
     u128 need_len = (u128)(sc->limit_n / p) + (u128)1;
 
@@ -225,7 +325,6 @@ static DagStatus sc_switch_promise_to_wheel(SieveCursor *sc, PromiseId pid, Node
     return DAG_OK;
 }
 
-/* Advances promise `pid` past `min_val` exclusively through unmarked 0 multipliers in the DAG. */
 static DagStatus sc_advance_promise(SieveCursor *sc, PromiseId pid, u128 min_val) {
     SievePromise *pr = &sc->promises[pid];
     uint64_t p = pr->prime;
@@ -307,7 +406,7 @@ static DagStatus sc_advance_promise(SieveCursor *sc, PromiseId pid, u128 min_val
                 u128 m = (u128)pr->mz.root_base + (u128)pr->mz.leaf_offset;
                 pr->next_hit = (u128)p * m;
             }
-        } else { /* MUL_PRE_P_DAG */
+        } else {
             while (true) {
                 if (!mul_zipper_step_leaf(sc->arena, &pr->mz)) {
                     pr->next_hit = (u128)sc->limit_n + (u128)1;
@@ -324,7 +423,7 @@ static DagStatus sc_advance_promise(SieveCursor *sc, PromiseId pid, u128 min_val
     return DAG_OK;
 }
 
-/* ---------------- Main Zipper Descent & Leaf Evaluation ---------------- */
+/* ---------------- Main Zipper Descent & Multi-Way Sealing ---------------- */
 
 static PromiseId concat_promise_lists(SieveCursor *sc, PromiseId a, PromiseId b) {
     if (a == PROMISE_NONE) return b;
@@ -347,34 +446,53 @@ static DagStatus sc_descend_to_leaf(
     u128 start = c_start;
 
     while (sc->arena->nodes[cur].kind == DAG_NODE_BRANCH) {
+        if (sc->depth + 1 >= sc->frame_cap) {
+            return DAG_ERR_INVALID;
+        }
+
+        uint32_t jidx = 0;
+        DagStatus st = dag_get_or_build_jump(sc->arena, cur, sc->jump_depth, &jidx);
+        if (st != DAG_OK) {
+            return st;
+        }
+
         sc->arena->stats.zipper_steps_down++;
         const DagNode *nd = &sc->arena->nodes[cur];
-        NodeId left = nd->left;
-        NodeId right = nd->right;
-        u128 lspan = sc->arena->nodes[left].span;
-        u128 mid = start + lspan;
-        u128 end = start + nd->span;
+        u128 span = nd->span;
 
         ZipFrame *f = &sc->frames[sc->depth];
         f->orig_branch = cur;
-        f->orig_left = left;
-        f->orig_right = right;
+        f->jump_idx = jidx;
+        f->cur_idx = 0;
+        f->sieve_modified = false;
+        f->tmpl_modified = false;
+        f->forced_mask = 1ULL; /* only child 0 is entered now; 1..fanout-1 remain unforced! */
         f->start = start;
-        f->mid = mid;
-        f->end = end;
-        f->in_right = false;
-        f->right_forced = false;
-        f->done_left_sieve = DAG_EMPTY_ID;
-        f->done_left_tmpl = DAG_EMPTY_ID;
+        f->end = start + span;
         f->tmpl_phase_valid = false;
         f->tmpl_entry_phase = 0;
-        f->waiting_head = PROMISE_NONE;
+        f->wait_nonempty_mask = 0ULL;
         f->rising_head = PROMISE_NONE;
 
-        PromiseId left_in = PROMISE_NONE;
+        NodeId first_child = DAG_EMPTY_ID;
+        if (jidx == 0) {
+            f->fanout = 2;
+            f->bin_left = nd->left;
+            f->bin_right = nd->right;
+            f->bin_mid = start + sc->arena->nodes[nd->left].span;
+            first_child = nd->left;
+        } else {
+            const DagJumpDesc *jd = &sc->arena->jumps[jidx];
+            f->fanout = jd->fanout;
+            f->bin_left = DAG_EMPTY_ID;
+            f->bin_right = DAG_EMPTY_ID;
+            f->bin_mid = 0;
+            first_child = jd->children[0];
+        }
+
+        PromiseId child0_in = PROMISE_NONE;
         PromiseId pcur = incoming;
         while (pcur != PROMISE_NONE) {
-            sc->arena->stats.promise_frame_ops++;
             SievePromise *pr = &sc->promises[pcur];
             PromiseId nxt = pr->next_link;
 
@@ -386,24 +504,27 @@ static DagStatus sc_descend_to_leaf(
                 }
             }
 
-            if (pr->next_hit < mid) {
-                pr->next_link = left_in;
-                left_in = pcur;
-            } else if (pr->next_hit < end) {
-                sc->arena->stats.promise_branch_skips++;
-                pr->next_link = f->waiting_head;
-                f->waiting_head = pcur;
-            } else {
+            if (pr->next_hit >= f->end) {
+                sc->arena->stats.promise_frame_ops++;
                 sc->arena->stats.promise_branch_skips++;
                 pr->next_link = f->rising_head;
                 f->rising_head = pcur;
+            } else {
+                uint8_t q = zf_select_child(sc->arena, f, pr->next_hit);
+                if (q == 0) {
+                    pr->next_link = child0_in;
+                    child0_in = pcur;
+                } else {
+                    sc->arena->stats.promise_branch_skips++;
+                    zf_push_child_wait(sc, f, q, pcur);
+                }
             }
             pcur = nxt;
         }
 
         sc->depth++;
-        cur = left;
-        incoming = left_in;
+        cur = first_child;
+        incoming = child0_in;
     }
 
     const DagNode *lnd = &sc->arena->nodes[cur];
@@ -432,7 +553,6 @@ static DagStatus sc_descend_to_leaf(
         return DAG_OK;
     }
 
-    /* DAG_NODE_ZERO (span == 1 at `start`) */
     if (incoming == PROMISE_NONE) {
         sc->leaf_sieve = DAG_ZERO_ID;
         sc->leaf_tmpl = DAG_ZERO_ID;
@@ -440,14 +560,12 @@ static DagStatus sc_descend_to_leaf(
 
         uint64_t p = (uint64_t)start;
         if (p <= sc->limit_n) {
-            /* Record prime for wheel queue / pre-p DAG if needed (visits ZERO children) */
             if (p <= 64 || (u128)p * (u128)p * (u128)p <= (u128)sc->limit_n) {
                 DagStatus st = sc_record_disc_prime(sc, p);
                 if (st != DAG_OK) {
                     return st;
                 }
             }
-            /* Attach lazy skip-counting promise if p >= 5 and p^2 <= limit_n (visits ZERO children) */
             if (p >= 5 && (u128)p * (u128)p <= (u128)sc->limit_n) {
                 PromiseId pid = PROMISE_NONE;
                 DagStatus st = sc_alloc_promise(sc, p, (u128)p * (u128)p, &pid);
@@ -461,7 +579,6 @@ static DagStatus sc_descend_to_leaf(
         return DAG_OK;
     }
 
-    /* Hit by >= 1 active promise: flip 0 -> 1 */
     sc->arena->stats.zero_to_one_flips++;
     sc->leaf_sieve = DAG_ONE1_ID;
     sc->leaf_is_prime = false;
@@ -486,7 +603,7 @@ static DagStatus sc_descend_to_leaf(
     return DAG_OK;
 }
 
-static DagStatus sc_resolve_left_tmpl(SieveCursor *sc, NodeId raw_id, NodeId *out_id) {
+static DagStatus sc_resolve_tmpl_slot(SieveCursor *sc, NodeId raw_id, NodeId *out_id) {
     if (raw_id != DEFERRED_COPY0_TMPL) {
         *out_id = raw_id;
         return DAG_OK;
@@ -501,8 +618,96 @@ static DagStatus sc_resolve_left_tmpl(SieveCursor *sc, NodeId raw_id, NodeId *ou
     );
 }
 
-/* Extends completed wheel `prev_wheel` (period `M_prev`) across `next_p` copies at x = M_prev,
- * visiting ZERO children inside `prev_wheel`. */
+static DagStatus sc_seal_frame_sieve(SieveCursor *sc, const ZipFrame *f, NodeId *out_sieve) {
+    if (!f->sieve_modified) {
+        sc->arena->stats.unmodified_branch_exits++;
+        *out_sieve = f->orig_branch;
+        return DAG_OK;
+    }
+    if (f->jump_idx == 0) {
+        sc->arena->stats.branch_clones++;
+        return dag_seam_join(sc->arena, f->done_sieve[0], f->done_sieve[1], out_sieve);
+    }
+
+    NodeId val[2 * DAG_MAX_FANOUT];
+    for (uint8_t j = 0; j < f->fanout; j++) {
+        val[j] = f->done_sieve[j];
+    }
+    uint8_t icnt = sc->arena->jumps[f->jump_idx].internal_count;
+    for (uint8_t k = 0; k < icnt; k++) {
+        DagJumpInternal in = sc->arena->jumps[f->jump_idx].internals[k];
+        NodeId lv = val[in.left_ref];
+        NodeId rv = val[in.right_ref];
+        if (lv == in.orig_left && rv == in.orig_right) {
+            sc->arena->stats.unmodified_branch_exits++;
+            val[DAG_MAX_FANOUT + k] = in.orig_branch;
+        } else {
+            sc->arena->stats.branch_clones++;
+            DagStatus st = dag_seam_join(sc->arena, lv, rv, &val[DAG_MAX_FANOUT + k]);
+            if (st != DAG_OK) {
+                return st;
+            }
+        }
+    }
+    *out_sieve = val[DAG_MAX_FANOUT + icnt - 1];
+    return DAG_OK;
+}
+
+static DagStatus sc_seal_frame_tmpl(SieveCursor *sc, const ZipFrame *f, NodeId *out_tmpl) {
+    NodeId cached_tmpl = DAG_EMPTY_ID;
+    if (!sc->arena->faults.fault_leak_early_squares &&
+        f->done_tmpl[0] != DEFERRED_COPY0_TMPL &&
+        f->tmpl_phase_valid &&
+        dag_memo_get(sc->arena, f->orig_branch, sc->active_wheel_prime,
+                     (uint64_t)f->tmpl_entry_phase, &cached_tmpl)) {
+        *out_tmpl = cached_tmpl;
+        return DAG_OK;
+    }
+
+    NodeId res = DAG_EMPTY_ID;
+    if (!f->tmpl_modified && f->done_tmpl[0] != DEFERRED_COPY0_TMPL) {
+        res = f->orig_branch;
+    } else if (f->jump_idx == 0) {
+        NodeId l0 = DAG_EMPTY_ID;
+        DagStatus st = sc_resolve_tmpl_slot(sc, f->done_tmpl[0], &l0);
+        if (st != DAG_OK) return st;
+        NodeId r1 = f->done_tmpl[1];
+        if (l0 == f->bin_left && r1 == f->bin_right) {
+            res = f->orig_branch;
+        } else {
+            st = dag_seam_join(sc->arena, l0, r1, &res);
+            if (st != DAG_OK) return st;
+        }
+    } else {
+        NodeId val[2 * DAG_MAX_FANOUT];
+        for (uint8_t j = 0; j < f->fanout; j++) {
+            DagStatus st = sc_resolve_tmpl_slot(sc, f->done_tmpl[j], &val[j]);
+            if (st != DAG_OK) return st;
+        }
+        uint8_t icnt = sc->arena->jumps[f->jump_idx].internal_count;
+        for (uint8_t k = 0; k < icnt; k++) {
+            DagJumpInternal in = sc->arena->jumps[f->jump_idx].internals[k];
+            NodeId lv = val[in.left_ref];
+            NodeId rv = val[in.right_ref];
+            if (lv == in.orig_left && rv == in.orig_right) {
+                val[DAG_MAX_FANOUT + k] = in.orig_branch;
+            } else {
+                DagStatus st = dag_seam_join(sc->arena, lv, rv, &val[DAG_MAX_FANOUT + k]);
+                if (st != DAG_OK) return st;
+            }
+        }
+        res = val[DAG_MAX_FANOUT + icnt - 1];
+    }
+
+    if (!sc->arena->faults.fault_leak_early_squares && f->tmpl_phase_valid) {
+        DagStatus st = dag_memo_put(sc->arena, f->orig_branch, sc->active_wheel_prime,
+                                    (uint64_t)f->tmpl_entry_phase, res);
+        if (st != DAG_OK) return st;
+    }
+    *out_tmpl = res;
+    return DAG_OK;
+}
+
 static DagStatus sc_extend_wheel_at_boundary(
     SieveCursor *sc,
     NodeId       prev_wheel,
@@ -510,7 +715,6 @@ static DagStatus sc_extend_wheel_at_boundary(
     NodeId       done_sieve_prefix,
     PromiseId    rising_promises
 ) {
-    /* Retire previous wheel prime's promise permanently (all its multiples are baked into prev_wheel) */
     PromiseId filtered = PROMISE_NONE;
     PromiseId pcur = rising_promises;
     while (pcur != PROMISE_NONE) {
@@ -531,7 +735,6 @@ static DagStatus sc_extend_wheel_at_boundary(
     sc->deferred_copy0_wheel = prev_wheel;
     sc->deferred_copy0_prime = next_p;
 
-    /* Find `next_p`'s promise (if p^2 <= limit_n) and switch it to MUL_WHEEL_PERIODIC on prev_wheel */
     PromiseId cur_p = filtered;
     while (cur_p != PROMISE_NONE) {
         if (sc->promises[cur_p].prime == next_p) {
@@ -560,28 +763,30 @@ static DagStatus sc_extend_wheel_at_boundary(
     NodeId cur = rep_root;
     while (cur != prev_wheel) {
         const DagNode *nd = &sc->arena->nodes[cur];
-        if (nd->kind != DAG_NODE_BRANCH || sc->depth >= 127) {
+        if (nd->kind != DAG_NODE_BRANCH || sc->depth + 1 >= sc->frame_cap) {
             return DAG_ERR_INVALID;
         }
         ZipFrame *f = &sc->frames[sc->depth++];
         f->orig_branch = cur;
-        f->orig_left = nd->left;
-        f->orig_right = nd->right;
+        f->jump_idx = 0;
+        f->fanout = 2;
+        f->cur_idx = 0;
+        f->sieve_modified = false;
+        f->tmpl_modified = false;
+        f->forced_mask = 1ULL;
+        f->bin_left = nd->left;
+        f->bin_right = nd->right;
         f->start = (u128)0;
-        f->mid = sc->arena->nodes[nd->left].span;
+        f->bin_mid = sc->arena->nodes[nd->left].span;
         f->end = nd->span;
-        f->in_right = false;
-        f->right_forced = false;
-        f->done_left_sieve = DAG_EMPTY_ID;
-        f->done_left_tmpl = DAG_EMPTY_ID;
         f->tmpl_phase_valid = false;
         f->tmpl_entry_phase = 0;
-        f->waiting_head = PROMISE_NONE;
+        f->wait_nonempty_mask = 0ULL;
         f->rising_head = PROMISE_NONE;
         cur = nd->left;
     }
 
-    /* Route active promises (all have next_hit >= m_prev) across the opened left-spine frames */
+    /* Route active promises across the opened repetition spine */
     PromiseId pass_down = filtered;
     for (size_t d = 0; d + 1 < sc->depth; d++) {
         ZipFrame *f = &sc->frames[d];
@@ -591,13 +796,12 @@ static DagStatus sc_extend_wheel_at_boundary(
             sc->arena->stats.promise_frame_ops++;
             PromiseId nxt = sc->promises[it].next_link;
             u128 hit = sc->promises[it].next_hit;
-            if (hit < f->mid) {
+            if (hit < f->bin_mid) {
                 sc->promises[it].next_link = next_down;
                 next_down = it;
             } else if (hit < f->end) {
                 sc->arena->stats.promise_branch_skips++;
-                sc->promises[it].next_link = f->waiting_head;
-                f->waiting_head = it;
+                zf_push_child_wait(sc, f, 1u, it);
             } else {
                 sc->arena->stats.promise_branch_skips++;
                 sc->promises[it].next_link = f->rising_head;
@@ -608,12 +812,15 @@ static DagStatus sc_extend_wheel_at_boundary(
         pass_down = next_down;
     }
 
-    /* Bottom spine frame `frames[depth - 1]` has Copy 0 as left child and Copy 1 subtree as right */
     ZipFrame *bot = &sc->frames[sc->depth - 1];
-    bot->in_right = true;
-    bot->right_forced = true;
-    bot->done_left_sieve = done_sieve_prefix;
-    bot->done_left_tmpl = sc->building_template ? DEFERRED_COPY0_TMPL : DAG_EMPTY_ID;
+    bot->done_sieve[0] = done_sieve_prefix;
+    bot->done_tmpl[0] = sc->building_template ? DEFERRED_COPY0_TMPL : DAG_EMPTY_ID;
+    if (done_sieve_prefix != bot->bin_left) {
+        bot->sieve_modified = true;
+    }
+    bot->tmpl_modified = true;
+    bot->cur_idx = 1;
+    bot->forced_mask |= (1ULL << 1);
 
     PromiseId right_in = PROMISE_NONE;
     PromiseId it = pass_down;
@@ -632,7 +839,7 @@ static DagStatus sc_extend_wheel_at_boundary(
     }
 
     sc->arena->stats.zipper_steps_sideways++;
-    return sc_descend_to_leaf(sc, bot->orig_right, bot->mid, right_in);
+    return sc_descend_to_leaf(sc, bot->bin_right, bot->bin_mid, right_in);
 }
 
 static DagStatus sc_advance_leaf(SieveCursor *sc) {
@@ -647,7 +854,6 @@ static DagStatus sc_advance_leaf(SieveCursor *sc) {
         st = dag_seam_join(sc->arena, DAG_ZERO_ID, DAG_ZERO_ID, &z2);
         if (st != DAG_OK) return st;
 
-        /* Build G_2 repeated 3 times (0..5): Branch(Copy0[0..2], Branch(Copy1[2..4], Copy2[4..6])) */
         NodeId rep3 = DAG_EMPTY_ID;
         st = dag_repeat(sc->arena, g2, 3, &rep3);
         if (st != DAG_OK) return st;
@@ -658,47 +864,54 @@ static DagStatus sc_advance_leaf(SieveCursor *sc) {
         sc->active_wheel_pid = PROMISE_NONE;
 
         sc->depth = 2;
-        /* Frame 0: [0..6), Copy 0 = [0..2) completed (`one2` in sieve, `g2` in tmpl) */
-        sc->frames[0].orig_branch = rep3;
-        sc->frames[0].orig_left = g2;
-        sc->frames[0].orig_right = right_2_6;
-        sc->frames[0].start = 0;
-        sc->frames[0].mid = 2;
-        sc->frames[0].end = 6;
-        sc->frames[0].in_right = true;
-        sc->frames[0].right_forced = true;
-        sc->frames[0].done_left_sieve = one2;
-        sc->frames[0].done_left_tmpl = g2;
-        sc->frames[0].tmpl_phase_valid = false;
-        sc->frames[0].waiting_head = PROMISE_NONE;
-        sc->frames[0].rising_head = PROMISE_NONE;
+        /* Frame 0: [0..6), Copy 0 = [0..2) completed */
+        ZipFrame *f0 = &sc->frames[0];
+        f0->orig_branch = rep3;
+        f0->jump_idx = 0;
+        f0->fanout = 2;
+        f0->cur_idx = 1;
+        f0->sieve_modified = (one2 != g2);
+        f0->tmpl_modified = false;
+        f0->forced_mask = 3ULL;
+        f0->bin_left = g2;
+        f0->bin_right = right_2_6;
+        f0->start = 0;
+        f0->bin_mid = 2;
+        f0->end = 6;
+        f0->done_sieve[0] = one2;
+        f0->done_tmpl[0] = g2;
+        f0->tmpl_phase_valid = false;
+        f0->wait_nonempty_mask = 0ULL;
+        f0->rising_head = PROMISE_NONE;
 
-        /* Frame 1: [2..6), Copy 1 = [2..4) completed (`z2` in sieve, `one2` in tmpl since 3 marked) */
-        sc->frames[1].orig_branch = right_2_6;
-        sc->frames[1].orig_left = g2;
-        sc->frames[1].orig_right = g2;
-        sc->frames[1].start = 2;
-        sc->frames[1].mid = 4;
-        sc->frames[1].end = 6;
-        sc->frames[1].in_right = true;
-        sc->frames[1].right_forced = true;
-        sc->frames[1].done_left_sieve = sc->arena->faults.fault_phase_wrap_off_by_one
-                                        ? DAG_EMPTY_ID : z2;
+        /* Frame 1: [2..6), Copy 1 = [2..4) completed */
+        ZipFrame *f1 = &sc->frames[1];
+        f1->orig_branch = right_2_6;
+        f1->jump_idx = 0;
+        f1->fanout = 2;
+        f1->cur_idx = 1;
+        f1->sieve_modified = (z2 != g2);
+        f1->tmpl_modified = true;
+        f1->forced_mask = 3ULL;
+        f1->bin_left = g2;
+        f1->bin_right = g2;
+        f1->start = 2;
+        f1->bin_mid = 4;
+        f1->end = 6;
+        f1->done_sieve[0] = z2;
         if (sc->arena->faults.fault_phase_wrap_off_by_one) {
-            /* Inject off-by-one wrap across Copy 0 -> Copy 1 boundary */
             NodeId faulty_c1 = DAG_EMPTY_ID;
             st = dag_seam_join(sc->arena, DAG_ONE1_ID, DAG_ZERO_ID, &faulty_c1);
             if (st != DAG_OK) return st;
-            sc->frames[1].done_left_tmpl = faulty_c1;
-            sc->frames[1].done_left_sieve = z2;
+            f1->done_tmpl[0] = faulty_c1;
         } else {
-            sc->frames[1].done_left_tmpl = one2;
+            f1->done_tmpl[0] = one2;
         }
-        sc->frames[1].tmpl_phase_valid = false;
-        sc->frames[1].waiting_head = PROMISE_NONE;
-        sc->frames[1].rising_head = PROMISE_NONE;
+        f1->tmpl_phase_valid = false;
+        f1->wait_nonempty_mask = 0ULL;
+        f1->rising_head = PROMISE_NONE;
 
-        sc->next_wheel_disc_idx = 2; /* index of prime 5 once discovered at x=5 */
+        sc->next_wheel_disc_idx = 2;
         sc->arena->stats.zipper_steps_sideways++;
         return sc_descend_to_leaf(sc, g2, (u128)4, sc->leaf_done_promises);
     }
@@ -708,46 +921,32 @@ static DagStatus sc_advance_leaf(SieveCursor *sc) {
     PromiseId rising = sc->leaf_done_promises;
     sc->leaf_done_promises = PROMISE_NONE;
 
-    while (sc->depth > 0 && sc->frames[sc->depth - 1].in_right) {
+    /* Pop all completed frames (`cur_idx + 1 == fanout`) */
+    while (sc->depth > 0) {
         ZipFrame *f = &sc->frames[sc->depth - 1];
-        sc->arena->stats.zipper_steps_up++;
+        uint8_t idx = f->cur_idx;
+        f->done_sieve[idx] = cur_sieve;
+        f->done_tmpl[idx] = cur_tmpl;
 
-        /* Seal sieve branch */
-        if (f->done_left_sieve == f->orig_left && cur_sieve == f->orig_right) {
-            sc->arena->stats.unmodified_branch_exits++;
-            cur_sieve = f->orig_branch;
-        } else {
-            sc->arena->stats.branch_clones++;
-            DagStatus st = dag_seam_join(sc->arena, f->done_left_sieve, cur_sieve, &cur_sieve);
-            if (st != DAG_OK) return st;
+        NodeId orig_ch = zf_orig_child(sc->arena, f, idx);
+        if (cur_sieve != orig_ch) {
+            f->sieve_modified = true;
+        }
+        if (sc->building_template && cur_tmpl != orig_ch) {
+            f->tmpl_modified = true;
         }
 
-        /* Seal template branch if active */
-        if (sc->building_template) {
-            NodeId cached_tmpl = DAG_EMPTY_ID;
-            if (!sc->arena->faults.fault_leak_early_squares &&
-                f->done_left_tmpl != DEFERRED_COPY0_TMPL &&
-                f->tmpl_phase_valid &&
-                dag_memo_get(sc->arena, f->orig_branch, sc->active_wheel_prime,
-                             (uint64_t)f->tmpl_entry_phase, &cached_tmpl)) {
-                cur_tmpl = cached_tmpl;
-            } else {
-                NodeId left_t = DAG_EMPTY_ID;
-                DagStatus st = sc_resolve_left_tmpl(sc, f->done_left_tmpl, &left_t);
-                if (st != DAG_OK) return st;
+        if (idx + 1 < f->fanout) {
+            break;
+        }
 
-                if (left_t == f->orig_left && cur_tmpl == f->orig_right) {
-                    cur_tmpl = f->orig_branch;
-                } else {
-                    st = dag_seam_join(sc->arena, left_t, cur_tmpl, &cur_tmpl);
-                    if (st != DAG_OK) return st;
-                }
-                if (!sc->arena->faults.fault_leak_early_squares && f->tmpl_phase_valid) {
-                    st = dag_memo_put(sc->arena, f->orig_branch, sc->active_wheel_prime,
-                                      (uint64_t)f->tmpl_entry_phase, cur_tmpl);
-                    if (st != DAG_OK) return st;
-                }
-            }
+        sc->arena->stats.zipper_steps_up++;
+        DagStatus st = sc_seal_frame_sieve(sc, f, &cur_sieve);
+        if (st != DAG_OK) return st;
+
+        if (sc->building_template) {
+            st = sc_seal_frame_tmpl(sc, f, &cur_tmpl);
+            if (st != DAG_OK) return st;
         }
 
         rising = concat_promise_lists(sc, f->rising_head, rising);
@@ -755,33 +954,53 @@ static DagStatus sc_advance_leaf(SieveCursor *sc) {
     }
 
     if (sc->depth > 0) {
-        /* Step sideways from completed left child into unforced right child */
+        /* Step sideways inside `frames[depth - 1]` to `next_idx = cur_idx + 1` */
         ZipFrame *f = &sc->frames[sc->depth - 1];
+        uint8_t next_idx = (uint8_t)(f->cur_idx + 1);
+        f->cur_idx = next_idx;
+        f->forced_mask |= (1ULL << next_idx);
         sc->arena->stats.zipper_steps_sideways++;
-        f->done_left_sieve = cur_sieve;
-        f->done_left_tmpl = cur_tmpl;
-        f->in_right = true;
-        f->right_forced = true;
 
-        PromiseId pool = concat_promise_lists(sc, f->waiting_head, rising);
-        f->waiting_head = PROMISE_NONE;
+        PromiseId child_in = zf_pop_child_wait(f, next_idx);
 
-        PromiseId right_in = PROMISE_NONE;
-        PromiseId it = pool;
+        /* Route `rising` promises directly up the open compressed ancestor spine to their LCA frame! */
+        PromiseId it = rising;
         while (it != PROMISE_NONE) {
-            sc->arena->stats.promise_frame_ops++;
             PromiseId nxt = sc->promises[it].next_link;
-            if (sc->promises[it].next_hit < f->end) {
-                sc->promises[it].next_link = right_in;
-                right_in = it;
-            } else {
+            u128 hit = sc->promises[it].next_hit;
+
+            /* Find deepest open ancestor frame `a` containing `hit` */
+            size_t a = sc->depth;
+            bool placed = false;
+            while (a > 0) {
+                a--;
+                sc->arena->stats.promise_frame_ops++;
+                ZipFrame *af = &sc->frames[a];
+                if (hit < af->end) {
+                    uint8_t q = zf_select_child(sc->arena, af, hit);
+                    if (a == sc->depth - 1 && q == next_idx) {
+                        sc->promises[it].next_link = child_in;
+                        child_in = it;
+                    } else {
+                        sc->arena->stats.promise_branch_skips++;
+                        zf_push_child_wait(sc, af, q, it);
+                    }
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed) {
+                /* Lies past root frame `frames[0].end` */
                 sc->arena->stats.promise_branch_skips++;
-                sc->promises[it].next_link = f->rising_head;
-                f->rising_head = it;
+                sc->promises[it].next_link = sc->frames[0].rising_head;
+                sc->frames[0].rising_head = it;
             }
             it = nxt;
         }
-        return sc_descend_to_leaf(sc, f->orig_right, f->mid, right_in);
+
+        NodeId next_child = zf_orig_child(sc->arena, f, next_idx);
+        u128 next_start = zf_child_start(sc->arena, f, next_idx);
+        return sc_descend_to_leaf(sc, next_child, next_start, child_in);
     }
 
     /* depth == 0: Full wheel period M_k completed! */
@@ -808,8 +1027,14 @@ DagStatus sieve_cursor_init(SieveCursor *sc, DagArena *arena, uint64_t limit_n) 
     memset(sc, 0, sizeof(*sc));
     sc->arena = arena;
     sc->limit_n = limit_n;
+    sc->jump_depth = dag_choose_jump_depth(arena, limit_n);
 
-    /* Record completed wheel G_2 = Branch(One(1), Zero) over 0..1 */
+    sc->frame_cap = 128;
+    sc->frames = (ZipFrame *)dag_calloc(arena, sc->frame_cap, sizeof(ZipFrame));
+    if (sc->frames == NULL) {
+        return DAG_ERR_OOM;
+    }
+
     NodeId g2 = DAG_EMPTY_ID;
     DagStatus st = dag_seam_join(arena, DAG_ONE1_ID, DAG_ZERO_ID, &g2);
     if (st != DAG_OK) return st;
@@ -824,7 +1049,6 @@ DagStatus sieve_cursor_init(SieveCursor *sc, DagArena *arena, uint64_t limit_n) 
         return DAG_OK;
     }
 
-    /* Set up initial frame covering [0..4): left=[0..2) One(2), right=[2..4) Branch(Zero, Zero) */
     NodeId one2 = DAG_EMPTY_ID;
     st = dag_intern_one(arena, (u128)2, &one2);
     if (st != DAG_OK) return st;
@@ -838,23 +1062,27 @@ DagStatus sieve_cursor_init(SieveCursor *sc, DagArena *arena, uint64_t limit_n) 
     if (st != DAG_OK) return st;
 
     sc->depth = 1;
-    sc->frames[0].orig_branch = root04;
-    sc->frames[0].orig_left = one2;
-    sc->frames[0].orig_right = z2;
-    sc->frames[0].start = 0;
-    sc->frames[0].mid = 2;
-    sc->frames[0].end = 4;
-    sc->frames[0].in_right = true;
-    sc->frames[0].right_forced = true;
-    sc->frames[0].done_left_sieve = one2;
-    sc->frames[0].done_left_tmpl = g2;
-    sc->frames[0].waiting_head = PROMISE_NONE;
-    sc->frames[0].rising_head = PROMISE_NONE;
+    ZipFrame *f0 = &sc->frames[0];
+    f0->orig_branch = root04;
+    f0->jump_idx = 0;
+    f0->fanout = 2;
+    f0->cur_idx = 1;
+    f0->sieve_modified = false;
+    f0->tmpl_modified = false;
+    f0->forced_mask = 3ULL;
+    f0->bin_left = one2;
+    f0->bin_right = z2;
+    f0->start = 0;
+    f0->bin_mid = 2;
+    f0->end = 4;
+    f0->done_sieve[0] = one2;
+    f0->done_tmpl[0] = g2;
+    f0->wait_nonempty_mask = 0ULL;
+    f0->rising_head = PROMISE_NONE;
 
     sc->in_bootstrap_2_3 = true;
     sc->building_template = false;
 
-    /* Descend to x = 2 (leaving x = 3 as an unforced right branch!) */
     return sc_descend_to_leaf(sc, z2, (u128)2, PROMISE_NONE);
 }
 
@@ -862,10 +1090,13 @@ void sieve_cursor_free(SieveCursor *sc) {
     if (sc == NULL) return;
     dag_free_mem(sc->disc_primes);
     dag_free_mem(sc->promises);
+    dag_free_mem(sc->frames);
     sc->disc_primes = NULL;
     sc->promises = NULL;
+    sc->frames = NULL;
     sc->disc_cap = 0;
     sc->promise_cap = 0;
+    sc->frame_cap = 0;
 }
 
 DagStatus sieve_cursor_step_one(
@@ -931,8 +1162,8 @@ DagStatus sieve_cursor_materialize_prefix(SieveCursor *sc, NodeId *out_prefix_ro
 
     for (size_t d = sc->depth; d > 0; d--) {
         const ZipFrame *f = &sc->frames[d - 1];
-        if (f->in_right) {
-            DagStatus st = dag_seam_join(sc->arena, f->done_left_sieve, cur, &cur);
+        for (uint8_t j = f->cur_idx; j > 0; j--) {
+            DagStatus st = dag_seam_join(sc->arena, f->done_sieve[j - 1], cur, &cur);
             if (st != DAG_OK) return st;
         }
     }
@@ -950,12 +1181,14 @@ void sieve_cursor_audit_right_branches(
     bool clean = true;
     for (size_t d = 0; d < sc->depth; d++) {
         const ZipFrame *f = &sc->frames[d];
-        if (!f->in_right) {
-            count++;
-            if (f->right_forced) {
-                clean = false;
+        if (f->cur_idx + 1 < f->fanout) {
+            count += (size_t)(f->fanout - 1 - f->cur_idx);
+            for (uint8_t q = (uint8_t)(f->cur_idx + 1); q < f->fanout; q++) {
+                if ((f->forced_mask & (1ULL << q)) != 0ULL) {
+                    clean = false;
+                }
             }
-            if (sc->arena->nodes[f->orig_branch].right != f->orig_right) {
+            if (f->jump_idx == 0 && sc->arena->nodes[f->orig_branch].right != f->bin_right) {
                 clean = false;
             }
         }
@@ -995,8 +1228,6 @@ DagStatus sieve_run(
         return st;
     }
 
-    /* Single continuous left-to-right leaf walk across [2 .. limit_n],
-     * skipping merged One(w) composite deserts in O(1) per leaf. */
     while (!sc.finished && sc.leaf_start <= (u128)limit_n) {
         if (sc.leaf_is_prime) {
             uint64_t p = (uint64_t)sc.leaf_start;
