@@ -1,376 +1,564 @@
 #include "wheel_dag.h"
 
+#include <assert.h>
 #include <stdlib.h>
 #include <string.h>
 
-static inline uint32_t mix_u64(uint64_t x)
-{
-    x ^= x >> 30;
-    x ^= x << 19;
-    x ^= x >> 27;
-    x ^= x << 13;
-    x ^= x >> 31;
-    return (uint32_t)x;
-}
-
-static bool grow_nodes(WheelDag *dag)
-{
-    uint32_t new_cap = dag->node_cap ? (dag->node_cap << 1) : UINT32_C(4096);
-    if (new_cap <= dag->node_cap)
+static bool ensure_node_cap(WheelDag *dag, uint32_t extra) {
+    if (dag->node_len + extra <= dag->node_cap) {
+        return true;
+    }
+    uint32_t new_cap = dag->node_cap ? dag->node_cap : 256U;
+    while (new_cap < dag->node_len + extra) {
+        if (new_cap > UINT32_MAX / 2U) {
+            return false;
+        }
+        new_cap *= 2U;
+    }
+    WheelNode *next_buf = (WheelNode *)realloc(dag->nodes, (size_t)new_cap * sizeof(WheelNode));
+    if (!next_buf) {
         return false;
-    /* sizeof(WheelNode) == 32 (1 << 5) */
-    size_t bytes = (size_t)new_cap << 5;
-    WheelNode *next = realloc(dag->nodes, bytes);
-    if (!next)
-        return false;
-    dag->nodes = next;
+    }
+    dag->dag_alloc_ops += dag->node_len;
+    dag->nodes = next_buf;
     dag->node_cap = new_cap;
     return true;
 }
 
-static uint32_t alloc_node(WheelDag *dag)
-{
-    if (dag->node_count >= dag->node_cap && !grow_nodes(dag))
+static uint32_t alloc_node(WheelDag *dag, WheelNode n) {
+    if (!ensure_node_cap(dag, 1U)) {
         abort();
-    uint32_t id = dag->node_count++;
-    ++dag->nodes_created;
+    }
+    uint32_t id = dag->node_len++;
+    dag->nodes[id] = n;
+    dag->dag_alloc_ops += 1ULL;
     return id;
 }
 
-static void rehash_gaps(WheelDag *dag)
-{
-    uint32_t new_cap = (dag->gap_mask + 1u) << 1;
-    uint32_t new_mask = new_cap - 1u;
-    uint32_t *nb = calloc(new_cap, sizeof(uint32_t));
-    if (!nb)
-        abort();
-    uint32_t old_cap = dag->gap_mask + 1u;
-    for (uint32_t i = 0; i < old_cap; ++i) {
-        uint32_t id = dag->gap_buckets[i];
-        while (id != 0) {
-            uint32_t next = dag->nodes[id].hash_next;
-            uint32_t slot = mix_u64(dag->nodes[id].extent) & new_mask;
-            dag->nodes[id].hash_next = nb[slot];
-            nb[slot] = id;
-            id = next;
+static bool memo_reset(WheelDag *dag, uint32_t min_cap) {
+    uint32_t cap = 1024U;
+    while (cap < min_cap) {
+        cap <<= 1U;
+    }
+    if (cap > dag->memo_cap) {
+        free(dag->memo);
+        dag->memo = (WheelMemoEntry *)calloc((size_t)cap, sizeof(WheelMemoEntry));
+        if (!dag->memo) {
+            dag->memo_cap = 0U;
+            return false;
         }
+        dag->memo_cap = cap;
+        dag->dag_alloc_ops += cap;
+    } else if (dag->memo_used > 0U) {
+        memset(dag->memo, 0, (size_t)dag->memo_cap * sizeof(WheelMemoEntry));
+        dag->dag_alloc_ops += dag->memo_cap;
     }
-    free(dag->gap_buckets);
-    dag->gap_buckets = nb;
-    dag->gap_mask = new_mask;
-}
-
-static void rehash_concats(WheelDag *dag)
-{
-    uint32_t new_cap = (dag->concat_mask + 1u) << 1;
-    uint32_t new_mask = new_cap - 1u;
-    uint32_t *nb = calloc(new_cap, sizeof(uint32_t));
-    if (!nb)
-        abort();
-    uint32_t old_cap = dag->concat_mask + 1u;
-    for (uint32_t i = 0; i < old_cap; ++i) {
-        uint32_t id = dag->concat_buckets[i];
-        while (id != 0) {
-            uint32_t next = dag->nodes[id].hash_next;
-            uint64_t key = ((uint64_t)dag->nodes[id].left << 32) |
-                           (uint64_t)dag->nodes[id].right;
-            uint32_t slot = mix_u64(key) & new_mask;
-            dag->nodes[id].hash_next = nb[slot];
-            nb[slot] = id;
-            id = next;
-        }
-    }
-    free(dag->concat_buckets);
-    dag->concat_buckets = nb;
-    dag->concat_mask = new_mask;
-}
-
-bool wheel_dag_init(WheelDag *dag, uint32_t initial_node_cap)
-{
-    memset(dag, 0, sizeof(*dag));
-    uint32_t cap = UINT32_C(4096);
-    while (cap < initial_node_cap)
-        cap <<= 1;
-
-    dag->nodes = calloc(cap, sizeof(WheelNode));
-    uint32_t gcap = UINT32_C(1024);
-    uint32_t ccap = UINT32_C(16384);
-    dag->gap_buckets = calloc(gcap, sizeof(uint32_t));
-    dag->concat_buckets = calloc(ccap, sizeof(uint32_t));
-    if (!dag->nodes || !dag->gap_buckets || !dag->concat_buckets) {
-        wheel_dag_destroy(dag);
-        return false;
-    }
-
-    dag->node_cap = cap;
-    dag->gap_mask = gcap - 1u;
-    dag->concat_mask = ccap - 1u;
-    dag->coalesce_seams = true;
-
-    /* Node 0: sentinel NONE */
-    dag->node_count = 1;
-    dag->nodes[0] = (WheelNode){0};
-
-    /* Node 1: canonical singleton OPEN(1) */
-    uint32_t open_id = alloc_node(dag);
-    dag->nodes[open_id] = (WheelNode){
-        .extent = 1,
-        .first_gap = 0,
-        .last_gap = 0,
-        .left = 0,
-        .right = 0,
-        .hash_next = 0,
-        .kind = WHEEL_OPEN
-    };
-    dag->ref_open = MAKE_REF(open_id, 0);
-
-    /* Canonical W_2 = Concat(GAP(1), OPEN(1)) = [0, 1] */
-    uint32_t g1 = wheel_dag_gap(dag, 1);
-    dag->ref_seed = wheel_dag_raw_concat(dag, g1, dag->ref_open);
-    dag->frozen_id = dag->node_count;
+    dag->memo_used = 0U;
     return true;
 }
 
-void wheel_dag_destroy(WheelDag *dag)
-{
+static inline uint64_t mix64(uint64_t k) {
+    k ^= k >> 33U;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33U;
+    return k;
+}
+
+static uint32_t memo_lookup(WheelDag *dag, uint64_t key) {
+    uint32_t mask = dag->memo_cap - 1U;
+    uint32_t idx = (uint32_t)mix64(key) & mask;
+    for (;;) {
+        dag->dag_strike_visits += 1ULL;
+        WheelMemoEntry e = dag->memo[idx];
+        if (e.result_id == 0U) {
+            return 0U;
+        }
+        if (e.key == key) {
+            dag->dag_memo_hits += 1ULL;
+            return e.result_id;
+        }
+        idx = (idx + 1U) & mask;
+    }
+}
+
+static void memo_insert(WheelDag *dag, uint64_t key, uint32_t result_id) {
+    if ((uint64_t)(dag->memo_used + 1U) * 2ULL >= (uint64_t)dag->memo_cap) {
+        uint32_t old_cap = dag->memo_cap;
+        WheelMemoEntry *old = dag->memo;
+        uint32_t new_cap = old_cap << 1U;
+        WheelMemoEntry *fresh = (WheelMemoEntry *)calloc((size_t)new_cap, sizeof(WheelMemoEntry));
+        if (!fresh) {
+            abort();
+        }
+        dag->memo = fresh;
+        dag->memo_cap = new_cap;
+        dag->memo_used = 0U;
+        dag->dag_alloc_ops += new_cap;
+        uint32_t mask = new_cap - 1U;
+        for (uint32_t i = 0U; i < old_cap; i++) {
+            if (old[i].result_id != 0U) {
+                uint32_t slot = (uint32_t)mix64(old[i].key) & mask;
+                while (dag->memo[slot].result_id != 0U) {
+                    slot = (slot + 1U) & mask;
+                }
+                dag->memo[slot] = old[i];
+                dag->memo_used++;
+                dag->dag_alloc_ops += 1ULL;
+            }
+        }
+        free(old);
+    }
+    uint32_t mask = dag->memo_cap - 1U;
+    uint32_t idx = (uint32_t)mix64(key) & mask;
+    while (dag->memo[idx].result_id != 0U) {
+        if (dag->memo[idx].key == key) {
+            dag->memo[idx].result_id = result_id;
+            return;
+        }
+        idx = (idx + 1U) & mask;
+        dag->dag_strike_visits += 1ULL;
+    }
+    dag->memo[idx].key = key;
+    dag->memo[idx].result_id = result_id;
+    dag->memo_used++;
+    dag->dag_alloc_ops += 1ULL;
+}
+
+bool wheel_dag_init(WheelDag *dag, uint32_t initial_node_cap) {
+    memset(dag, 0, sizeof(*dag));
+    if (initial_node_cap < 64U) {
+        initial_node_cap = 64U;
+    }
+    if (!ensure_node_cap(dag, initial_node_cap)) {
+        return false;
+    }
+    (void)alloc_node(dag, (WheelNode){0});
+    dag->open_leaf_id = alloc_node(dag, (WheelNode){
+        .extent     = 1ULL,
+        .open_count = 1ULL,
+        .left       = 0U,
+        .right      = 0U,
+        .kind       = (uint8_t)WDAG_OPEN,
+        .all_gap    = 0U,
+        .reserved   = 0U
+    });
+    return true;
+}
+
+void wheel_dag_free(WheelDag *dag) {
+    if (!dag) {
+        return;
+    }
     free(dag->nodes);
-    free(dag->gap_buckets);
-    free(dag->concat_buckets);
+    free(dag->memo);
     memset(dag, 0, sizeof(*dag));
 }
 
-uint32_t wheel_dag_gap(WheelDag *dag, uint64_t width)
-{
-    if (width == 0)
-        return REF_NONE;
-    if (width >= WHEEL_SPAN_INF)
-        width = WHEEL_SPAN_INF;
+uint32_t wheel_dag_make_gap(WheelDag *dag, uint64_t extent) {
+    assert(extent > 0ULL);
+    return alloc_node(dag, (WheelNode){
+        .extent     = extent,
+        .open_count = 0ULL,
+        .left       = 0U,
+        .right      = 0U,
+        .kind       = (uint8_t)WDAG_GAP,
+        .all_gap    = 1U,
+        .reserved   = 0U
+    });
+}
 
-    if (width < 2048u) {
-        uint32_t cached = dag->small_gaps[width];
-        if (cached != 0) {
-            ++dag->hash_dedups;
-            return cached;
+static bool subtree_starts_with_gap(const WheelDag *dag, uint32_t id) {
+    while (dag->nodes[id].kind == (uint8_t)WDAG_CONCAT) {
+        id = dag->nodes[id].left;
+    }
+    return dag->nodes[id].kind == (uint8_t)WDAG_GAP;
+}
+
+static bool subtree_ends_with_gap(const WheelDag *dag, uint32_t id) {
+    while (dag->nodes[id].kind == (uint8_t)WDAG_CONCAT) {
+        id = dag->nodes[id].right;
+    }
+    return dag->nodes[id].kind == (uint8_t)WDAG_GAP;
+}
+
+static uint32_t pop_trailing_gap(WheelDag *dag, uint32_t id, uint64_t *gap_out) {
+    dag->dag_coalesce_ops += 1ULL;
+    WheelNode cur = dag->nodes[id];
+    assert(cur.kind == (uint8_t)WDAG_CONCAT);
+    if (dag->nodes[cur.right].all_gap) {
+        *gap_out = dag->nodes[cur.right].extent;
+        return cur.left;
+    }
+    uint32_t new_right = pop_trailing_gap(dag, cur.right, gap_out);
+    WheelNode ln = dag->nodes[cur.left];
+    WheelNode rn = dag->nodes[new_right];
+    return alloc_node(dag, (WheelNode){
+        .extent     = ln.extent + rn.extent,
+        .open_count = ln.open_count + rn.open_count,
+        .left       = cur.left,
+        .right      = new_right,
+        .kind       = (uint8_t)WDAG_CONCAT,
+        .all_gap    = 0U,
+        .reserved   = 0U
+    });
+}
+
+static uint32_t pop_leading_gap(WheelDag *dag, uint32_t id, uint64_t *gap_out) {
+    dag->dag_coalesce_ops += 1ULL;
+    WheelNode cur = dag->nodes[id];
+    assert(cur.kind == (uint8_t)WDAG_CONCAT);
+    if (dag->nodes[cur.left].all_gap) {
+        *gap_out = dag->nodes[cur.left].extent;
+        return cur.right;
+    }
+    uint32_t new_left = pop_leading_gap(dag, cur.left, gap_out);
+    WheelNode ln = dag->nodes[new_left];
+    WheelNode rn = dag->nodes[cur.right];
+    return alloc_node(dag, (WheelNode){
+        .extent     = ln.extent + rn.extent,
+        .open_count = ln.open_count + rn.open_count,
+        .left       = new_left,
+        .right      = cur.right,
+        .kind       = (uint8_t)WDAG_CONCAT,
+        .all_gap    = 0U,
+        .reserved   = 0U
+    });
+}
+
+uint32_t wheel_dag_make_concat(WheelDag *dag, uint32_t left_id, uint32_t right_id) {
+    dag->dag_coalesce_ops += 1ULL;
+    WheelNode ln = dag->nodes[left_id];
+    WheelNode rn = dag->nodes[right_id];
+
+    if (ln.all_gap && rn.all_gap) {
+        return wheel_dag_make_gap(dag, ln.extent + rn.extent);
+    }
+
+    if (subtree_ends_with_gap(dag, left_id) && subtree_starts_with_gap(dag, right_id)) {
+        if (ln.all_gap) {
+            uint64_t rg = 0ULL;
+            uint32_t r_core = pop_leading_gap(dag, right_id, &rg);
+            uint32_t merged_gap = wheel_dag_make_gap(dag, ln.extent + rg);
+            ln = dag->nodes[merged_gap];
+            rn = dag->nodes[r_core];
+            return alloc_node(dag, (WheelNode){
+                .extent     = ln.extent + rn.extent,
+                .open_count = rn.open_count,
+                .left       = merged_gap,
+                .right      = r_core,
+                .kind       = (uint8_t)WDAG_CONCAT,
+                .all_gap    = 0U,
+                .reserved   = 0U
+            });
         }
-        uint32_t id = alloc_node(dag);
-        uint32_t g32 = (uint32_t)width;
-        dag->nodes[id] = (WheelNode){
-            .extent = width,
-            .first_gap = g32,
-            .last_gap = g32,
-            .left = 0,
-            .right = 0,
-            .hash_next = 0,
-            .kind = WHEEL_GAP
-        };
-        uint32_t ref = MAKE_REF(id, 0);
-        dag->small_gaps[width] = ref;
-        return ref;
-    }
-
-    uint32_t slot = mix_u64(width) & dag->gap_mask;
-    uint32_t cur = dag->gap_buckets[slot];
-    while (cur != 0) {
-        if (dag->nodes[cur].extent == width) {
-            ++dag->hash_dedups;
-            return MAKE_REF(cur, 0);
+        if (rn.all_gap) {
+            uint64_t lg = 0ULL;
+            uint32_t l_core = pop_trailing_gap(dag, left_id, &lg);
+            uint32_t merged_gap = wheel_dag_make_gap(dag, lg + rn.extent);
+            ln = dag->nodes[l_core];
+            rn = dag->nodes[merged_gap];
+            return alloc_node(dag, (WheelNode){
+                .extent     = ln.extent + rn.extent,
+                .open_count = ln.open_count,
+                .left       = l_core,
+                .right      = merged_gap,
+                .kind       = (uint8_t)WDAG_CONCAT,
+                .all_gap    = 0U,
+                .reserved   = 0U
+            });
         }
-        cur = dag->nodes[cur].hash_next;
+        uint64_t lg = 0ULL;
+        uint64_t rg = 0ULL;
+        uint32_t l_core = pop_trailing_gap(dag, left_id, &lg);
+        uint32_t r_core = pop_leading_gap(dag, right_id, &rg);
+        uint32_t mid_gap = wheel_dag_make_gap(dag, lg + rg);
+        WheelNode lcn = dag->nodes[l_core];
+        WheelNode mgn = dag->nodes[mid_gap];
+        uint32_t left_with_mid = alloc_node(dag, (WheelNode){
+            .extent     = lcn.extent + mgn.extent,
+            .open_count = lcn.open_count,
+            .left       = l_core,
+            .right      = mid_gap,
+            .kind       = (uint8_t)WDAG_CONCAT,
+            .all_gap    = 0U,
+            .reserved   = 0U
+        });
+        ln = dag->nodes[left_with_mid];
+        rn = dag->nodes[r_core];
+        return alloc_node(dag, (WheelNode){
+            .extent     = ln.extent + rn.extent,
+            .open_count = ln.open_count + rn.open_count,
+            .left       = left_with_mid,
+            .right      = r_core,
+            .kind       = (uint8_t)WDAG_CONCAT,
+            .all_gap    = 0U,
+            .reserved   = 0U
+        });
     }
 
-    if ((dag->gap_entries << 1) >= dag->gap_mask) {
-        rehash_gaps(dag);
-        slot = mix_u64(width) & dag->gap_mask;
-    }
-
-    uint32_t id = alloc_node(dag);
-    uint32_t g32 = wheel_sat_gap32(width);
-    dag->nodes[id] = (WheelNode){
-        .extent = width,
-        .first_gap = g32,
-        .last_gap = g32,
-        .left = 0,
-        .right = 0,
-        .hash_next = dag->gap_buckets[slot],
-        .kind = WHEEL_GAP
-    };
-    dag->gap_buckets[slot] = id;
-    ++dag->gap_entries;
-    return MAKE_REF(id, 0);
+    return alloc_node(dag, (WheelNode){
+        .extent     = ln.extent + rn.extent,
+        .open_count = ln.open_count + rn.open_count,
+        .left       = left_id,
+        .right      = right_id,
+        .kind       = (uint8_t)WDAG_CONCAT,
+        .all_gap    = 0U,
+        .reserved   = 0U
+    });
 }
 
-uint32_t wheel_dag_raw_concat(WheelDag *dag, uint32_t left_ref, uint32_t right_ref)
-{
-    if (left_ref == REF_NONE)
-        return right_ref;
-    if (right_ref == REF_NONE)
-        return left_ref;
+uint32_t wheel_dag_make_repeat(WheelDag *dag, uint32_t count, uint32_t child_id) {
+    assert(count >= 1U);
+    if (count == 1U) {
+        return child_id;
+    }
+    WheelNode cn = dag->nodes[child_id];
+    if (cn.all_gap) {
+        return wheel_dag_make_gap(dag, cn.extent * (uint64_t)count);
+    }
+    return alloc_node(dag, (WheelNode){
+        .extent     = cn.extent * (uint64_t)count,
+        .open_count = cn.open_count * (uint64_t)count,
+        .left       = child_id,
+        .right      = count,
+        .kind       = (uint8_t)WDAG_REPEAT,
+        .all_gap    = 0U,
+        .reserved   = 0U
+    });
+}
 
-    /* Canonical mirror normalization: if we look up (left_ref, right_ref),
-       hash directly on the exact child edge handles. */
-    uint64_t key = ((uint64_t)left_ref << 32) | (uint64_t)right_ref;
-    uint32_t slot = mix_u64(key) & dag->concat_mask;
-    uint32_t cur = dag->concat_buckets[slot];
-    while (cur != 0) {
-        const WheelNode *n = &dag->nodes[cur];
-        if (n->left == left_ref && n->right == right_ref) {
-            ++dag->hash_dedups;
-            return MAKE_REF(cur, 0);
+uint32_t wheel_dag_build_w2(WheelDag *dag) {
+    uint32_t g1 = wheel_dag_make_gap(dag, 1ULL);
+    return wheel_dag_make_concat(dag, g1, dag->open_leaf_id);
+}
+
+uint64_t wheel_dag_kth_open(WheelDag *dag, uint32_t root_id, uint64_t k) {
+    uint64_t offset = 0ULL;
+    uint32_t cur_id = root_id;
+    for (;;) {
+        dag->dag_strike_visits += 1ULL;
+        WheelNode n = dag->nodes[cur_id];
+        assert(k < n.open_count);
+        if (n.kind == (uint8_t)WDAG_OPEN) {
+            return offset;
         }
-        cur = n->hash_next;
-    }
-
-    if ((dag->concat_entries + (dag->concat_entries >> 1)) >= dag->concat_mask) {
-        rehash_concats(dag);
-        slot = mix_u64(key) & dag->concat_mask;
-    }
-
-    uint64_t ext = wheel_sat_add(wheel_extent(dag, left_ref), wheel_extent(dag, right_ref));
-    uint64_t fg64 = wheel_first_gap(dag, left_ref);
-    if (wheel_kind(dag, left_ref) == WHEEL_GAP)
-        fg64 = wheel_sat_add(fg64, wheel_first_gap(dag, right_ref));
-
-    uint64_t lg64 = wheel_last_gap(dag, right_ref);
-    if (wheel_kind(dag, right_ref) == WHEEL_GAP)
-        lg64 = wheel_sat_add(wheel_last_gap(dag, left_ref), lg64);
-
-    uint32_t id = alloc_node(dag);
-    dag->nodes[id] = (WheelNode){
-        .extent = ext,
-        .first_gap = wheel_sat_gap32(fg64),
-        .last_gap = wheel_sat_gap32(lg64),
-        .left = left_ref,
-        .right = right_ref,
-        .hash_next = dag->concat_buckets[slot],
-        .kind = WHEEL_CONCAT
-    };
-    dag->concat_buckets[slot] = id;
-    ++dag->concat_entries;
-    return MAKE_REF(id, 0);
-}
-
-static uint32_t peel_last_gap(WheelDag *dag, uint32_t ref, uint64_t *gap_out)
-{
-    if (wheel_kind(dag, ref) == WHEEL_GAP) {
-        *gap_out = wheel_extent(dag, ref);
-        return REF_NONE;
-    }
-    uint32_t l = wheel_left(dag, ref);
-    uint32_t r = wheel_right(dag, ref);
-    uint32_t r_trim = peel_last_gap(dag, r, gap_out);
-    if (r_trim == REF_NONE)
-        return l;
-    return wheel_dag_raw_concat(dag, l, r_trim);
-}
-
-static uint32_t replace_first_gap(WheelDag *dag, uint32_t ref, uint64_t merged_width)
-{
-    if (wheel_kind(dag, ref) == WHEEL_GAP)
-        return wheel_dag_gap(dag, merged_width);
-    uint32_t l = wheel_left(dag, ref);
-    uint32_t r = wheel_right(dag, ref);
-    uint32_t l_new = replace_first_gap(dag, l, merged_width);
-    return wheel_dag_raw_concat(dag, l_new, r);
-}
-
-uint32_t wheel_dag_concat(WheelDag *dag, uint32_t left_ref, uint32_t right_ref)
-{
-    if (left_ref == REF_NONE)
-        return right_ref;
-    if (right_ref == REF_NONE)
-        return left_ref;
-
-    if (!dag->coalesce_seams)
-        return wheel_dag_raw_concat(dag, left_ref, right_ref);
-
-    if (wheel_kind(dag, left_ref) == WHEEL_GAP && wheel_kind(dag, right_ref) == WHEEL_GAP) {
-        ++dag->seam_merges;
-        return wheel_dag_gap(dag, wheel_sat_add(wheel_extent(dag, left_ref),
-                                                wheel_extent(dag, right_ref)));
-    }
-
-    uint64_t lg = wheel_last_gap(dag, left_ref);
-    uint64_t fg = wheel_first_gap(dag, right_ref);
-    if (lg > 0 && fg > 0) {
-        ++dag->seam_merges;
-        uint64_t peeled = 0;
-        uint32_t l_body = peel_last_gap(dag, left_ref, &peeled);
-        uint32_t r_merged = replace_first_gap(dag, right_ref, wheel_sat_add(peeled, fg));
-        if (l_body == REF_NONE)
-            return r_merged;
-        return wheel_dag_raw_concat(dag, l_body, r_merged);
-    }
-
-    return wheel_dag_raw_concat(dag, left_ref, right_ref);
-}
-
-uint32_t wheel_dag_repeat(WheelDag *dag, uint32_t child_ref, uint64_t count)
-{
-    if (child_ref == REF_NONE || count == 0)
-        return REF_NONE;
-    if (count == 1)
-        return child_ref;
-    if (wheel_kind(dag, child_ref) == WHEEL_GAP)
-        return wheel_dag_gap(dag, wheel_shift_add_mul(wheel_extent(dag, child_ref), count));
-
-    /* Precompute power-of-2 doublings D[k] = Repeat(2^k, child_ref) in O(log count)
-       hash-consed nodes, then fold identically to wheel_split_left_copies(count). */
-    uint32_t doublings[64];
-    doublings[0] = child_ref;
-    uint32_t max_k = 0;
-    while ((UINT64_C(1) << max_k) < count && max_k < 62u) {
-        doublings[max_k + 1u] = wheel_dag_concat(dag, doublings[max_k], doublings[max_k]);
-        ++max_k;
-    }
-    if ((UINT64_C(1) << max_k) == count)
-        return doublings[max_k];
-
-    /* Assemble bits of count from LSB to MSB so every recursive split
-       count = high_pow2 + rem matches wheel_split_left_copies(count) exactly! */
-    uint32_t acc = REF_NONE;
-    for (uint32_t k = 0; k <= max_k; ++k) {
-        if ((count >> k) & UINT64_C(1)) {
-            if (acc == REF_NONE)
-                acc = doublings[k];
-            else
-                acc = wheel_dag_concat(dag, doublings[k], acc);
+        if (n.kind == (uint8_t)WDAG_CONCAT) {
+            WheelNode ln = dag->nodes[n.left];
+            if (k < ln.open_count) {
+                cur_id = n.left;
+            } else {
+                offset += ln.extent;
+                k -= ln.open_count;
+                cur_id = n.right;
+            }
+        } else if (n.kind == (uint8_t)WDAG_REPEAT) {
+            WheelNode cn = dag->nodes[n.left];
+            uint64_t copy_idx = k / cn.open_count;
+            offset += copy_idx * cn.extent;
+            k %= cn.open_count;
+            cur_id = n.left;
+        } else {
+            abort();
         }
     }
-    return acc;
 }
 
-static uint32_t strip_leading_unit_gap(WheelDag *dag, uint32_t ref)
-{
-    uint64_t fg = wheel_first_gap(dag, ref);
-    if (fg == 0)
-        return ref;
-    if (wheel_kind(dag, ref) == WHEEL_GAP) {
-        uint64_t ext = wheel_extent(dag, ref);
-        return ext > 1 ? wheel_dag_gap(dag, ext - 1) : REF_NONE;
+static uint32_t strike_rec(WheelDag *dag, uint32_t node_id, uint32_t prime, uint32_t phase);
+
+static uint32_t strike_repeat_balanced(
+    WheelDag *dag, uint32_t child_id, uint32_t count, uint32_t prime, uint32_t phase
+) {
+    dag->dag_strike_visits += 1ULL;
+    uint64_t total_ext = dag->nodes[child_id].extent * (uint64_t)count;
+    if ((uint64_t)phase >= total_ext) {
+        if (count == 1U) {
+            return child_id;
+        }
+        uint32_t c_left = count / 2U;
+        uint32_t c_right = count - c_left;
+        uint32_t l_id = strike_repeat_balanced(dag, child_id, c_left, prime, prime);
+        uint32_t r_id = strike_repeat_balanced(dag, child_id, c_right, prime, prime);
+        return wheel_dag_make_concat(dag, l_id, r_id);
     }
-    uint32_t l = wheel_left(dag, ref);
-    uint32_t r = wheel_right(dag, ref);
-    uint32_t l_rem = strip_leading_unit_gap(dag, l);
-    if (l_rem == REF_NONE)
-        return r;
-    return wheel_dag_raw_concat(dag, l_rem, r);
+    if (count == 1U) {
+        return strike_rec(dag, child_id, prime, phase);
+    }
+    uint32_t c_left = count / 2U;
+    uint32_t c_right = count - c_left;
+    uint64_t left_ext = dag->nodes[child_id].extent * (uint64_t)c_left;
+    uint32_t rem = (uint32_t)(left_ext % (uint64_t)prime);
+    uint32_t right_phase = (phase >= rem) ? (phase - rem) : (phase + prime - rem);
+
+    uint32_t l_id = strike_repeat_balanced(dag, child_id, c_left, prime, phase);
+    uint32_t r_id = strike_repeat_balanced(dag, child_id, c_right, prime, right_phase);
+    return wheel_dag_make_concat(dag, l_id, r_id);
 }
 
-uint32_t wheel_dag_close_palindrome(WheelDag *dag, uint32_t half_wheel_ref)
-{
-    /* half_wheel_ref covers [0, p#/2) with index 0 == GAP(1) and [1, p#/2)
-       as low_body. Index p#/2 is divisible by 3 (hence GAP(1)), and
-       [p#/2 + 1, p#) is Mirror(low_body). */
-    uint32_t low_body = strip_leading_unit_gap(dag, half_wheel_ref);
-    uint32_t mid_gap = wheel_dag_gap(dag, 1);
-    uint32_t upper = wheel_dag_concat(dag, mid_gap, wheel_mirror(dag, low_body));
-    return wheel_dag_concat(dag, half_wheel_ref, upper);
+static uint32_t strike_rec(WheelDag *dag, uint32_t node_id, uint32_t prime, uint32_t phase) {
+    dag->dag_strike_visits += 1ULL;
+    WheelNode n = dag->nodes[node_id];
+
+    if (n.all_gap || (uint64_t)phase >= n.extent) {
+        return node_id;
+    }
+    if (n.kind == (uint8_t)WDAG_OPEN) {
+        assert(phase == 0U);
+        return wheel_dag_make_gap(dag, 1ULL);
+    }
+
+    uint64_t key = ((uint64_t)node_id << 32U) | (uint64_t)phase;
+    uint32_t cached = memo_lookup(dag, key);
+    if (cached != 0U) {
+        return cached;
+    }
+
+    uint32_t res = node_id;
+    if (n.kind == (uint8_t)WDAG_CONCAT) {
+        uint32_t left_id = n.left;
+        uint32_t right_id = n.right;
+        uint64_t left_ext = dag->nodes[left_id].extent;
+        uint32_t rem = (uint32_t)(left_ext % (uint64_t)prime);
+        uint32_t right_phase = (phase >= rem) ? (phase - rem) : (phase + prime - rem);
+
+        uint32_t new_left = strike_rec(dag, left_id, prime, phase);
+        uint32_t new_right = strike_rec(dag, right_id, prime, right_phase);
+        if (new_left != left_id || new_right != right_id) {
+            res = wheel_dag_make_concat(dag, new_left, new_right);
+        }
+    } else if (n.kind == (uint8_t)WDAG_REPEAT) {
+        res = strike_repeat_balanced(dag, n.left, n.right, prime, phase);
+    } else {
+        abort();
+    }
+
+    memo_insert(dag, key, res);
+    return res;
 }
 
-size_t wheel_dag_memory_bytes(const WheelDag *dag)
-{
-    size_t node_bytes = (size_t)dag->node_cap << 5;
-    size_t gap_bytes = (size_t)(dag->gap_mask + 1u) << 2;
-    size_t concat_bytes = (size_t)(dag->concat_mask + 1u) << 2;
-    return sizeof(*dag) + node_bytes + gap_bytes + concat_bytes;
+uint32_t wheel_dag_strike(WheelDag *dag, uint32_t root_id, uint32_t prime, uint32_t phase) {
+    assert(prime >= 2U);
+    phase %= prime;
+    if (!memo_reset(dag, 1024U)) {
+        abort();
+    }
+    return strike_rec(dag, root_id, prime, phase);
+}
+
+static void flatten_rec(
+    WheelDag *dag,
+    uint32_t node_id,
+    uint64_t *cursor,
+    uint32_t *spokes_out,
+    size_t *out_len,
+    size_t cap
+) {
+    dag->dag_flatten_ops += 1ULL;
+    WheelNode n = dag->nodes[node_id];
+    if (n.all_gap) {
+        *cursor += n.extent;
+        return;
+    }
+    if (n.kind == (uint8_t)WDAG_OPEN) {
+        if (*out_len >= cap) {
+            abort();
+        }
+        spokes_out[(*out_len)++] = (uint32_t)(*cursor);
+        *cursor += 1ULL;
+        return;
+    }
+    if (n.kind == (uint8_t)WDAG_CONCAT) {
+        flatten_rec(dag, n.left, cursor, spokes_out, out_len, cap);
+        flatten_rec(dag, n.right, cursor, spokes_out, out_len, cap);
+        return;
+    }
+    if (n.kind == (uint8_t)WDAG_REPEAT) {
+        for (uint32_t i = 0U; i < n.right; i++) {
+            flatten_rec(dag, n.left, cursor, spokes_out, out_len, cap);
+        }
+        return;
+    }
+    abort();
+}
+
+size_t wheel_dag_flatten(WheelDag *dag, uint32_t root_id, uint32_t *spokes_out, size_t cap) {
+    uint64_t cursor = 0ULL;
+    size_t out_len = 0U;
+    flatten_rec(dag, root_id, &cursor, spokes_out, &out_len, cap);
+    if (cursor != dag->nodes[root_id].extent || out_len != (size_t)dag->nodes[root_id].open_count) {
+        abort();
+    }
+    return out_len;
+}
+
+bool wheel_compile_dynamic(uint64_t max_period, CompiledWheel *out_wheel, WheelDag *opt_keep_dag) {
+    memset(out_wheel, 0, sizeof(*out_wheel));
+    if (max_period < 2ULL) {
+        max_period = 2ULL;
+    }
+    if (max_period > 223092870ULL) {
+        max_period = 223092870ULL;
+    }
+
+    WheelDag local_dag;
+    WheelDag *dag = opt_keep_dag ? opt_keep_dag : &local_dag;
+    if (!wheel_dag_init(dag, 512U)) {
+        return false;
+    }
+
+    uint32_t root = wheel_dag_build_w2(dag);
+    out_wheel->base_primes[0] = 2U;
+    out_wheel->num_base_primes = 1U;
+    out_wheel->p_b = 2U;
+
+    for (;;) {
+        WheelNode rn = dag->nodes[root];
+        uint64_t next_p = (rn.open_count >= 2ULL)
+            ? wheel_dag_kth_open(dag, root, 1ULL)
+            : (1ULL + rn.extent);
+        if (rn.extent > max_period / next_p) {
+            break;
+        }
+        assert(out_wheel->num_base_primes < 16U);
+        uint32_t p = (uint32_t)next_p;
+        uint32_t rep = wheel_dag_make_repeat(dag, p, root);
+        root = wheel_dag_strike(dag, rep, p, 0U);
+        out_wheel->base_primes[out_wheel->num_base_primes++] = p;
+        out_wheel->p_b = p;
+    }
+
+    WheelNode final_n = dag->nodes[root];
+    out_wheel->B = (uint32_t)final_n.extent;
+    out_wheel->phi_B = (uint32_t)final_n.open_count;
+    out_wheel->root_id = root;
+    out_wheel->spokes = (uint32_t *)malloc((size_t)out_wheel->phi_B * sizeof(uint32_t));
+    if (!out_wheel->spokes) {
+        if (!opt_keep_dag) {
+            wheel_dag_free(dag);
+        }
+        return false;
+    }
+
+    size_t n_spokes = wheel_dag_flatten(dag, root, out_wheel->spokes, (size_t)out_wheel->phi_B);
+    if (n_spokes != (size_t)out_wheel->phi_B) {
+        abort();
+    }
+
+    out_wheel->build_elem_ops =
+        dag->dag_alloc_ops +
+        dag->dag_strike_visits +
+        dag->dag_coalesce_ops +
+        dag->dag_flatten_ops;
+
+    if (!opt_keep_dag) {
+        wheel_dag_free(dag);
+    }
+    return true;
+}
+
+void wheel_compiled_free(CompiledWheel *wheel) {
+    if (!wheel) {
+        return;
+    }
+    free(wheel->spokes);
+    memset(wheel, 0, sizeof(*wheel));
 }
