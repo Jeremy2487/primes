@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 typedef struct {
@@ -87,7 +88,7 @@ int main(void) {
     printf("=== Stage 1 Pure 2-Way DAG Sieve: Honest Sharing & Complexity Scaling ===\n\n");
     printf("%-10s | %-9s | %-7s | %-8s | %-8s | %-9s | %-8s | %-8s | %-8s | %-8s | %-8s\n",
            "Limit n", "pi(n)", "Share%", "Clones/n", "Cl*lln/n", "FinalLvs",
-           "CanonNd", "PeakNd", "Ops/n", "Ops/nlln", "Time(ms)");
+           "CanonNd", "ArenaMB", "Ops/n", "Ops/nlln", "Time(ms)");
     printf("-----------------------------------------------------------------------------------------------------------------------\n");
 
     DagStats saved_stats[7];
@@ -131,8 +132,9 @@ int main(void) {
         uint64_t elem_ops = dag_total_elementary_ops(&snap);
         double ops_per_n = (double)elem_ops / (double)n;
         double ops_norm = ops_per_n / lln;
+        double arena_mb = (double)dag_arena_memory_bytes(&arena) / (1024.0 * 1024.0);
 
-        printf("%10" PRIu64 " | %9" PRIu64 " | %6.2f%% | %8.4f | %8.4f | %9zu | %8zu | %8zu | %8.2f | %8.2f | %8.2f\n",
+        printf("%10" PRIu64 " | %9" PRIu64 " | %6.2f%% | %8.4f | %8.4f | %9zu | %8zu | %7.2fM | %8.2f | %8.2f | %8.2f\n",
                n,
                res.prime_count,
                share_pct,
@@ -140,7 +142,7 @@ int main(void) {
                clones_norm,
                final_leaves,
                final_distinct,
-               arena.node_count,
+               arena_mb,
                ops_per_n,
                ops_norm,
                (t1 - t0) * 1000.0);
@@ -166,6 +168,42 @@ int main(void) {
                (double)s->seam_spine_steps / (double)n,
                (double)tot / (double)n,
                saved_hashes[i]);
+    }
+
+    printf("\nPer-Prime-Scale Structural Sharing on a 1,000,000-Slot Shared Wheel Graph (G_{30,030} x 34):\n");
+    {
+        DagArena p_arena;
+        if (dag_arena_init(&p_arena, 16384, NULL) == DAG_OK) {
+            static const uint64_t w_primes[6] = {2, 3, 5, 7, 11, 13};
+            NodeId g30030 = DAG_EMPTY_ID;
+            eager_oracle_build_wheel_primes(&p_arena, w_primes, 6, false, &g30030);
+            NodeId base_1m = DAG_EMPTY_ID;
+            NodeId rep = DAG_EMPTY_ID;
+            dag_repeat(&p_arena, g30030, 34, &rep);
+            dag_crop_prefix(&p_arena, rep, (u128)1000001ULL, &base_1m);
+
+            static const uint64_t test_primes[] = {17, 31, 97, 313, 631, 997, 1009};
+            printf("%-8s | %-12s | %-10s | %-11s | %-12s | %-14s\n",
+                   "Prime p", "First Hit p^2", "0->1 Flips", "BrClones", "BrSkips", "UntouchedShare%");
+            printf("---------------------------------------------------------------------------------\n");
+            for (size_t k = 0; k < sizeof(test_primes) / sizeof(test_primes[0]); k++) {
+                uint64_t p = test_primes[k];
+                memset(&p_arena.stats, 0, sizeof(p_arena.stats));
+                NodeId out = DAG_EMPTY_ID;
+                dag_apply_periodic_promise(&p_arena, base_1m, p, (u128)p * (u128)p, &out, NULL);
+                uint64_t reused = p_arena.stats.unmodified_branch_exits + p_arena.stats.promise_branch_skips;
+                uint64_t denom  = reused + p_arena.stats.branch_clones;
+                double pct = denom > 0 ? 100.0 * (double)reused / (double)denom : 100.0;
+                printf("%8" PRIu64 " | %12" PRIu64 " | %10" PRIu64 " | %11" PRIu64 " | %12" PRIu64 " | %13.2f%%\n",
+                       p,
+                       p * p,
+                       p_arena.stats.zero_to_one_flips,
+                       p_arena.stats.branch_clones,
+                       p_arena.stats.promise_branch_skips,
+                       pct);
+            }
+            dag_arena_free(&p_arena);
+        }
     }
 
     printf("\nWheel-by-Wheel Structural Sharing & Collapse Breakdown (up to 19# = 9,699,690):\n");
