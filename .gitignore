@@ -1,0 +1,7 @@
+build/
+*.o
+*.dSYM/
+test_suite
+test_suite_san
+bench_telemetry
+.DS_Store
