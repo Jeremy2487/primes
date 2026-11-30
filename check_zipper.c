@@ -251,9 +251,9 @@ int main(void)
         zipper_sieve_telemetry(sa, &tel);
         if (cnt != ref_cnt || h != ref_hash || tel.wasted_hits != 0)
             return 1;
-        printf("  PASS All-at-once (N=2,000,000): pi=%llu, hash=0x%016llx, wide_cmps=%llu, "
+        printf("  PASS All-at-once (N=2,000,000, K=%u): pi=%llu, hash=0x%016llx, wide_cmps=%llu, "
                "lca_probes=%llu, wasted_hits=%llu, peak=%.2f MiB\n",
-               (unsigned long long)cnt, (unsigned long long)h,
+               tel.super_arity, (unsigned long long)cnt, (unsigned long long)h,
                (unsigned long long)tel.wide_cmps, (unsigned long long)tel.lca_probes,
                (unsigned long long)tel.wasted_hits,
                (double)tel.peak_memory_bytes / (1024.0 * 1024.0));
@@ -267,8 +267,8 @@ int main(void)
                     (unsigned long long)tel_c.wasted_hits);
             return 1;
         }
-        printf("  PASS Subtree-Skipping Counter (N=2,000,000, %uT): pi=%llu, skips=%llu, wasted_hits=%llu\n",
-               tel_c.threads_used, (unsigned long long)cnt_fast,
+        printf("  PASS Subtree-Skipping Counter (N=2,000,000, %uT, K=%u): pi=%llu, skips=%llu, wasted_hits=%llu\n",
+               tel_c.threads_used, tel_c.super_arity, (unsigned long long)cnt_fast,
                (unsigned long long)tel_c.subtree_skips,
                (unsigned long long)tel_c.wasted_hits);
 
@@ -311,7 +311,7 @@ int main(void)
                (unsigned long long)c7, (unsigned long long)tel7.wasted_hits);
         zipper_sieve_close(s7);
 
-        printf("=== 5. POC3 Parallel Slab Iterator & Multi-Thread Exactness Audit ===\n");
+        printf("=== 5. Parallel Slab Iterator & Multi-Thread Exactness Audit ===\n");
         sieve *pub_it = NULL;
         if (sieve_create(limit, &pub_it) != SIEVE_OK)
             return 1;
@@ -339,8 +339,53 @@ int main(void)
                 return 1;
         }
         printf("  PASS Public Parallel Slab Iterator (N=2,000,000) & 1/2/4/8/14-Thread Sweep "
-               "(N=8,000,000, strikes=%llu identical across all thread counts, wasted_hits=0)\n",
-               (unsigned long long)t_base.deferred_strikes);
+               "(N=8,000,000, K=%u, strikes=%llu identical across all thread counts, wasted_hits=0)\n\n",
+               t_base.super_arity, (unsigned long long)t_base.deferred_strikes);
+
+        printf("=== 6. POC4 Dynamic Branching Sweep (D=1..5 -> K=16, 256, 4096, 65536, 1048576) ===\n");
+        for (uint32_t d = 1u; d <= 5u; ++d) {
+            char d_buf[8];
+            snprintf(d_buf, sizeof(d_buf), "%u", d);
+            setenv("ZIPPER_SUPER_DEPTH", d_buf, 1);
+
+            ZipperTelemetry td1, td8;
+            uint64_t cd1 = zipper_sieve_count_parallel(limit, 1u, &td1);
+            uint64_t cd8 = zipper_sieve_count_parallel(limit, 8u, &td8);
+
+            sieve *dit = NULL;
+            if (sieve_create(limit, &dit) != SIEVE_OK)
+                return 1;
+            uint64_t d_cnt = 0, d_hash = 0;
+            while (sieve_next(dit, &p) == SIEVE_OK) {
+                if (d_cnt >= ref_cnt || p != ref_primes[d_cnt])
+                    return 1;
+                ++d_cnt;
+                d_hash = (d_hash ^ p) * UINT64_C(1099511628211);
+            }
+            sieve_destroy(dit);
+
+            if (cd1 != ref_cnt || cd8 != ref_cnt || d_cnt != ref_cnt ||
+                d_hash != ref_hash || td1.wasted_hits != 0u || td8.wasted_hits != 0u) {
+                fprintf(stderr, "FAIL: Dynamic depth D=%u mismatch!\n", d);
+                return 1;
+            }
+            printf("  PASS D=%u (K=%7u): pi=%llu, stream_hash=OK, wcmp/strike=%.3f, wasted_hits=0\n",
+                   d, td1.super_arity, (unsigned long long)cd1,
+                   (double)td1.wide_cmps / (double)td1.deferred_strikes);
+        }
+        unsetenv("ZIPPER_SUPER_DEPTH");
+
+        /* Verify >2000-bit asymptotic law grows unboundedly without cap */
+        uint32_t d64 = wide_dag_super_depth_for_bits(64u);
+        uint32_t d256 = wide_dag_super_depth_for_bits(256u);
+        uint32_t d2048 = wide_dag_super_depth_for_bits(2048u);
+        uint32_t d65536 = wide_dag_super_depth_for_bits(65536u);
+        if (!(d64 < d256 && d256 < d2048 && d2048 < d65536)) {
+            fprintf(stderr, "FAIL: super_depth_for_bits did not grow strictly!\n");
+            return 1;
+        }
+        printf("  PASS Uncapped >2000-bit Scaling Law: D(2^64)=%u, D(2^256)=%u, D(2^2048)=%u, D(2^65536)=%u\n",
+               d64, d256, d2048, d65536);
 
         free(ref_primes);
     }

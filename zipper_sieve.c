@@ -302,8 +302,6 @@ static void spchunk_collect_primes_from_ref(SpokeChunkBank *b, uint32_t ref,
 
 static uint32_t spchunk_get_root(SpokeChunkBank *b, uint32_t ver_idx, uint32_t chunk_idx);
 
-/* Seeks first survivor >= m_min in version ver_idx; stores cursor in WalkCold
-   (using cur_offs = (const uint16_t *)(uintptr_t)leaf_id so realloc never dangles!). */
 static uint64_t spchunk_seek_ge(SpokeChunkBank *b, uint32_t ver_idx,
                                 uint64_t m_min, WalkCold *c)
 {
@@ -417,7 +415,6 @@ static void spchunk_build_next(SpokeChunkBank *b)
             reader_cap = p_max;
     }
 
-    /* Ensure b->primes[] has all primes <= reader_cap from completed chunks */
     while (c > 0u &&
            (b->prime_count == 0u || b->primes[b->prime_count - 1u] <= reader_cap) &&
            b->scanned_chunks_for_primes < c) {
@@ -427,7 +424,6 @@ static void spchunk_build_next(SpokeChunkBank *b)
     }
 
     if (c == 0u) {
-        /* Chunk 0 discovers primes [17..173] directly on the fly! */
         uint32_t *vers = calloc(64u, sizeof(uint32_t));
         if (!vers)
             abort();
@@ -544,7 +540,6 @@ static uint32_t spchunk_get_root(SpokeChunkBank *b, uint32_t ver_idx, uint32_t c
 
 static uint32_t spchunk_build_w13_tree(SpokeChunkBank *b, const uint8_t *w13_hgaps)
 {
-    /* 5,760 survivors of W_13 in [0, 30030) -> 360 MLeaf16s -> L1 -> L2 -> root */
     uint32_t leaf_refs[360];
     uint16_t cur_off = 0u;
     uint32_t h_idx = 0u;
@@ -634,7 +629,6 @@ static SpokeChunkBank *spchunk_create(uint64_t max_n_hint, const uint8_t *opt_w1
 static void spchunk_ensure_for_limit(SpokeChunkBank *b, uint64_t limit, uint32_t first_striker_p)
 {
     uint64_t sqrt_lim = isqrt_u64_nomul(limit);
-    /* Ensure primes up to sqrt_lim are collected */
     while (b->prime_count == 0u || b->primes[b->prime_count - 1u] < sqrt_lim) {
         uint32_t need_c = b->scanned_chunks_for_primes;
         while (b->chunk_count <= need_c)
@@ -646,7 +640,6 @@ static void spchunk_ensure_for_limit(SpokeChunkBank *b, uint64_t limit, uint32_t
             break;
     }
 
-    /* Pre-build all multiplier chunks reachable by first_striker_p >= 17 */
     uint32_t p_den = first_striker_p >= 17u ? first_striker_p : 17u;
     uint64_t rem = 0;
     uint64_t max_m = divmod_u64_nomul(limit, p_den, &rem) + 2u;
@@ -687,8 +680,171 @@ static void spchunk_destroy(SpokeChunkBank *b)
 }
 
 /* =========================================================================
-   POC3 Core: WideSuper256 + Finger-LCA Huet Zipper Engine
+   POC4 Core: Dynamic K(n)=16^D(n) ZipFrameDyn + Zero-Memset 64-ary Pyramid
    ========================================================================= */
+
+static inline void zframe_clear_all_sparse(ZipFrameDyn *lf)
+{
+    uint64_t rm = lf->root_mask;
+    if (__builtin_expect(rm == 0u, 1))
+        return;
+    while (rm != 0u) {
+        uint32_t w2 = (uint32_t)__builtin_ctzll(rm);
+        rm &= rm - 1u;
+        uint64_t m2 = lf->l2_mask[w2];
+        lf->l2_mask[w2] = 0u;
+        while (m2 != 0u) {
+            uint32_t b2 = (uint32_t)__builtin_ctzll(m2);
+            m2 &= m2 - 1u;
+            uint32_t w1 = (w2 << 6) + b2;
+            uint64_t m1 = lf->l1_mask[w1];
+            lf->l1_mask[w1] = 0u;
+            while (m1 != 0u) {
+                uint32_t b1 = (uint32_t)__builtin_ctzll(m1);
+                m1 &= m1 - 1u;
+                lf->l0_mask[(w1 << 6) + b1] = 0u;
+            }
+        }
+    }
+    lf->root_mask = 0u;
+}
+
+static void zframe_ensure_capacity(ZipFrameDyn *lf, uint32_t needed_arity)
+{
+    if (needed_arity <= lf->cap_arity)
+        return;
+    zframe_clear_all_sparse(lf);
+
+    uint32_t cap = 256u;
+    while (cap < needed_arity)
+        cap <<= 4;
+
+    uint32_t n0 = (cap + 63u) >> 6;
+    uint32_t n1 = (n0 + 63u) >> 6;
+    uint32_t n2 = (n1 + 63u) >> 6;
+
+    free(lf->slot_waiters);
+    free(lf->l0_mask);
+    free(lf->l1_mask);
+    free(lf->l2_mask);
+
+    lf->slot_waiters = malloc((size_t)cap << 2);
+    lf->l0_mask = calloc(n0, sizeof(uint64_t));
+    lf->l1_mask = calloc(n1, sizeof(uint64_t));
+    lf->l2_mask = calloc(n2, sizeof(uint64_t));
+    if (!lf->slot_waiters || !lf->l0_mask || !lf->l1_mask || !lf->l2_mask)
+        abort();
+
+    lf->root_mask = 0u;
+    lf->cap_arity = cap;
+}
+
+static void zframe_destroy(ZipFrameDyn *lf)
+{
+    free(lf->slot_waiters);
+    free(lf->l0_mask);
+    free(lf->l1_mask);
+    free(lf->l2_mask);
+    memset(lf, 0, sizeof(*lf));
+}
+
+static size_t zframe_memory_bytes(const ZipFrameDyn *lf)
+{
+    if (lf->cap_arity == 0u)
+        return 0u;
+    uint32_t n0 = (lf->cap_arity + 63u) >> 6;
+    uint32_t n1 = (n0 + 63u) >> 6;
+    uint32_t n2 = (n1 + 63u) >> 6;
+    size_t mem = (size_t)lf->cap_arity << 2;
+    mem += (size_t)(n0 + n1 + n2) << 3;
+    return mem;
+}
+
+static inline void zframe_park_slot(ZipFrameDyn *lf, WalkHot *hot,
+                                    uint32_t slot, uint32_t wid, uint64_t rem_ord)
+{
+    uint32_t w0 = slot >> 6;
+    uint64_t b0 = UINT64_C(1) << (slot & 63u);
+    uint64_t prev0 = lf->l0_mask[w0];
+    hot[wid].ordinary = rem_ord;
+    hot[wid].next_walk = (prev0 & b0) ? lf->slot_waiters[slot] : WALK_NONE;
+    lf->slot_waiters[slot] = wid;
+    if ((prev0 & b0) == 0u) {
+        lf->l0_mask[w0] = prev0 | b0;
+        if (prev0 == 0u) {
+            uint32_t w1 = w0 >> 6;
+            uint64_t b1 = UINT64_C(1) << (w0 & 63u);
+            uint64_t prev1 = lf->l1_mask[w1];
+            lf->l1_mask[w1] = prev1 | b1;
+            if (prev1 == 0u) {
+                uint32_t w2 = w1 >> 6;
+                uint64_t b2 = UINT64_C(1) << (w1 & 63u);
+                lf->l2_mask[w2] |= b2;
+                lf->root_mask |= (UINT64_C(1) << w2);
+            }
+        }
+    }
+}
+
+static inline void zframe_clear_slot(ZipFrameDyn *lf, uint32_t slot)
+{
+    uint32_t w0 = slot >> 6;
+    uint64_t m0 = lf->l0_mask[w0] & ~(UINT64_C(1) << (slot & 63u));
+    lf->l0_mask[w0] = m0;
+    if (m0 == 0u) {
+        uint32_t w1 = w0 >> 6;
+        uint64_t m1 = lf->l1_mask[w1] & ~(UINT64_C(1) << (w0 & 63u));
+        lf->l1_mask[w1] = m1;
+        if (m1 == 0u) {
+            uint32_t w2 = w1 >> 6;
+            uint64_t m2 = lf->l2_mask[w2] & ~(UINT64_C(1) << (w1 & 63u));
+            lf->l2_mask[w2] = m2;
+            if (m2 == 0u)
+                lf->root_mask &= ~(UINT64_C(1) << w2);
+        }
+    }
+}
+
+/* Finds next set waiter slot >= `from` in O(1) __builtin_ctzll instructions
+   across up to 16,777,216 spokes (0 linear word scans!). */
+static inline uint32_t zframe_next_set(const ZipFrameDyn *lf, uint32_t from,
+                                       uint32_t limit_slot)
+{
+    if (lf->root_mask == 0u || from >= limit_slot)
+        return limit_slot;
+
+    uint32_t w0 = from >> 6;
+    uint64_t m0 = lf->l0_mask[w0] & (~UINT64_C(0) << (from & 63u));
+    if (m0 != 0u) {
+        uint32_t idx = (w0 << 6) + (uint32_t)__builtin_ctzll(m0);
+        return idx < limit_slot ? idx : limit_slot;
+    }
+
+    uint32_t w1 = w0 >> 6;
+    uint32_t next_b1 = (w0 & 63u) + 1u;
+    uint64_t m1 = (next_b1 < 64u) ? (lf->l1_mask[w1] & (~UINT64_C(0) << next_b1)) : 0u;
+    if (m1 != 0u) {
+        w0 = (w1 << 6) + (uint32_t)__builtin_ctzll(m1);
+        uint32_t idx = (w0 << 6) + (uint32_t)__builtin_ctzll(lf->l0_mask[w0]);
+        return idx < limit_slot ? idx : limit_slot;
+    }
+
+    uint32_t w2 = w1 >> 6;
+    uint32_t next_b2 = (w1 & 63u) + 1u;
+    uint64_t m2 = (next_b2 < 64u) ? (lf->l2_mask[w2] & (~UINT64_C(0) << next_b2)) : 0u;
+    if (m2 == 0u) {
+        uint32_t next_r = w2 + 1u;
+        uint64_t rm = (next_r < 64u) ? (lf->root_mask & (~UINT64_C(0) << next_r)) : 0u;
+        if (rm == 0u)
+            return limit_slot;
+        w2 = (uint32_t)__builtin_ctzll(rm);
+        m2 = lf->l2_mask[w2];
+    }
+    w1 = (w2 << 6) + (uint32_t)__builtin_ctzll(m2);
+    w0 = (w1 << 6) + (uint32_t)__builtin_ctzll(lf->l1_mask[w1]);
+    uint32_t idx = (w0 << 6) + (uint32_t)__builtin_ctzll(lf->l0_mask[w0]);
+    return idx < limit_slot ? idx : limit_slot;
+}
 
 static uint64_t periodic_seek_ge(const uint8_t *hgaps, uint32_t phi,
                                  uint64_t period, uint64_t m_min, WalkCold *c)
@@ -725,54 +881,37 @@ static inline uint32_t walk_next_hgap(SpokeChunkBank *bank, WalkCold *c)
     return hg;
 }
 
-static inline uint32_t mask256_next_set(const uint64_t m[4], uint32_t from, uint32_t limit_slot)
-{
-    uint32_t w = from >> 6;
-    if (w >= 4u)
-        return limit_slot;
-    uint64_t word = m[w] & (~UINT64_C(0) << (from & 63u));
-    while (word == 0u) {
-        if (++w >= 4u)
-            return limit_slot;
-        word = m[w];
-    }
-    uint32_t idx = (w << 6) + (uint32_t)__builtin_ctzll(word);
-    return idx < limit_slot ? idx : limit_slot;
-}
-
-static inline void sieve_enter_super256(ZipperSieve *s, uint32_t super_id,
-                                        uint64_t sub_start, uint32_t due_list)
+static inline void sieve_enter_super_dyn(ZipperSieve *s, uint32_t super_id,
+                                         uint64_t sub_start, uint32_t due_list)
 {
     const WideDag *dag = s->dag_view;
-    ZipFrame256 *lf = &s->lframe;
+    const WideSuperMeta *meta = &dag->super_meta[super_id];
+    ZipFrameDyn *lf = &s->lframe;
+
+    if (meta->arity > lf->cap_arity)
+        zframe_ensure_capacity(lf, meta->arity);
+    else
+        zframe_clear_all_sparse(lf);
+
     lf->sub_start = sub_start;
-    lf->sub_end = sub_start + (uint64_t)dag->super_extent[super_id];
+    lf->sub_end = sub_start + (uint64_t)meta->total_ext;
     lf->super_id = super_id;
     /* Skip spoke 0 (integer 1) at the very start of [1, limit]! */
     lf->cur_slot = (s->win_start == 1u && sub_start == 0u) ? 1u : 0u;
-    lf->arity = dag->super_arity[super_id];
+    lf->arity = meta->arity;
     lf->active = 1u;
-    lf->waiter_mask[0] = 0u;
-    lf->waiter_mask[1] = 0u;
-    lf->waiter_mask[2] = 0u;
-    lf->waiter_mask[3] = 0u;
 
     if (due_list != WALK_NONE) {
-        const WideGroup16 *grp = &dag->super_groups[super_id];
-        const WideSpoke256 *spk = &dag->super_spokes[super_id];
+        uint32_t d_stages = meta->depth;
         uint32_t wid = due_list;
         while (wid != WALK_NONE) {
             uint32_t nxt = s->hot[wid].next_walk;
-            uint16_t ord16 = (uint16_t)s->hot[wid].ordinary;
+            uint32_t ord32 = (uint32_t)s->hot[wid].ordinary;
             ++s->wide_cmps;
-            uint32_t slot = wide256_find_slot(grp, spk, ord16);
-            uint16_t prev_end = slot ? spk->spoke_end[slot - 1u] : 0u;
-            uint32_t w = slot >> 6;
-            uint64_t bit = UINT64_C(1) << (slot & 63u);
-            s->hot[wid].ordinary = (uint64_t)(ord16 - prev_end);
-            s->hot[wid].next_walk = (lf->waiter_mask[w] & bit) ? lf->slot_waiters[slot] : WALK_NONE;
-            lf->slot_waiters[slot] = wid;
-            lf->waiter_mask[w] |= bit;
+            s->simd_stages += d_stages;
+            uint32_t prev_end = 0u;
+            uint32_t slot = wide_super_dyn_find_slot(dag, meta, ord32, &prev_end);
+            zframe_park_slot(lf, s->hot, slot, wid, (uint64_t)(ord32 - prev_end));
             wid = nxt;
         }
     }
@@ -797,6 +936,7 @@ static inline void sieve_push_upper16(ZipperSieve *s, uint32_t node_id,
             uint32_t nxt = s->hot[wid].next_walk;
             uint64_t ord = s->hot[wid].ordinary;
             ++s->wide_cmps;
+            ++s->simd_stages;
             uint32_t slot = wide16_u64_find_slot(nd->child_end, ord);
             uint64_t prev_end = slot ? nd->child_end[slot - 1u] : 0u;
             uint32_t bit = UINT32_C(1) << slot;
@@ -814,38 +954,33 @@ static inline void sieve_mount_root(ZipperSieve *s, uint32_t root_ref, uint32_t 
 {
     s->udepth = 0u;
     s->lframe.active = 0u;
+    zframe_clear_all_sparse(&s->lframe);
     s->has_pending_leaf = false;
     s->due_here = WALK_NONE;
     s->focus_active = true;
 
-    if (wide_tag(root_ref) == WIDE_TAG_SUPER256)
-        sieve_enter_super256(s, wide_id(root_ref), 0u, due_list);
+    if (wide_tag(root_ref) == WIDE_TAG_SUPER)
+        sieve_enter_super_dyn(s, wide_id(root_ref), 0u, due_list);
     else
         sieve_push_upper16(s, wide_id(root_ref), 0u, due_list);
 }
 
-/* Intra-Super256 O(1) Fast Path + Exponential Finger LCA Search */
+/* Intra-SuperDyn O(1) Fast Path + Exponential Finger LCA Search */
 static inline void sieve_park_walk_finger(ZipperSieve *s, uint32_t wid, uint64_t target_rel)
 {
     const WideDag *dag = s->dag_view;
 
-    /* Fast path: strike lands inside the active 256-spoke leaf-parent frame! */
+    /* Fast path: strike lands inside the active K(n)-spoke leaf-parent frame! */
     if (s->lframe.active && target_rel < s->lframe.sub_end) {
+        const WideSuperMeta *meta = &dag->super_meta[s->lframe.super_id];
         ++s->lca_probes;
         ++s->wide_cmps;
-        uint32_t sid = s->lframe.super_id;
-        uint16_t local_ord = (uint16_t)(target_rel - s->lframe.sub_start);
-        const WideSpoke256 *spk = &dag->super_spokes[sid];
-        uint32_t slot = wide256_find_slot(&dag->super_groups[sid], spk, local_ord);
-        uint16_t prev_end = slot ? spk->spoke_end[slot - 1u] : 0u;
-        uint32_t w = slot >> 6;
-        uint64_t bit = UINT64_C(1) << (slot & 63u);
-        s->hot[wid].ordinary = (uint64_t)(local_ord - prev_end);
-        s->hot[wid].next_walk = (s->lframe.waiter_mask[w] & bit)
-                                    ? s->lframe.slot_waiters[slot]
-                                    : WALK_NONE;
-        s->lframe.slot_waiters[slot] = wid;
-        s->lframe.waiter_mask[w] |= bit;
+        s->simd_stages += meta->depth;
+        uint32_t local_ord = (uint32_t)(target_rel - s->lframe.sub_start);
+        uint32_t prev_end = 0u;
+        uint32_t slot = wide_super_dyn_find_slot(dag, meta, local_ord, &prev_end);
+        zframe_park_slot(&s->lframe, s->hot, slot, wid,
+                         (uint64_t)(local_ord - prev_end));
         return;
     }
 
@@ -894,6 +1029,7 @@ static inline void sieve_park_walk_finger(ZipperSieve *s, uint32_t wid, uint64_t
     const WideNode16 *nd = &dag->nodes[uf->node_id];
     uint64_t local_ord = target_rel - uf->sub_start;
     ++s->wide_cmps;
+    ++s->simd_stages;
     uint32_t slot = wide16_u64_find_slot(nd->child_end, local_ord);
     uint64_t prev_end = slot ? nd->child_end[slot - 1u] : 0u;
     uint32_t bit = UINT32_C(1) << slot;
@@ -903,11 +1039,9 @@ static inline void sieve_park_walk_finger(ZipperSieve *s, uint32_t wid, uint64_t
     uf->waiter_mask |= bit;
 }
 
-/* Advances upper spine until the next ZipFrame256 is active (or window ends),
-   skipping entire strike-free subtrees in O(1) when count_mode == true! */
-static bool sieve_advance_to_super256(ZipperSieve *s, bool count_mode,
-                                      uint64_t record_horizon, uint64_t limit,
-                                      uint64_t *skipped_primes)
+static bool sieve_advance_to_super_dyn(ZipperSieve *s, bool count_mode,
+                                       uint64_t record_horizon, uint64_t limit,
+                                       uint64_t *skipped_primes)
 {
     const WideDag *dag = s->dag_view;
     while (s->udepth > 0u) {
@@ -954,16 +1088,13 @@ static bool sieve_advance_to_super256(ZipperSieve *s, bool count_mode,
         if (due == WALK_NONE && count_mode &&
             (s->win_start + slot_lo) > record_horizon &&
             (s->win_start + slot_hi) <= limit + 1u) {
-            /* Note: Copy-0 Super256-0 contains integer 1 at spoke 0, which has
-               s->win_start + slot_lo == 1 <= record_horizon (record_horizon >= 1),
-               so Copy-0 Super256-0 is never skipped whole! */
             ++s->subtree_skips;
             *skipped_primes += wide_opens(dag, child);
             continue;
         }
 
-        if (wide_tag(child) == WIDE_TAG_SUPER256) {
-            sieve_enter_super256(s, wide_id(child), slot_lo, due);
+        if (wide_tag(child) == WIDE_TAG_SUPER) {
+            sieve_enter_super_dyn(s, wide_id(child), slot_lo, due);
             return true;
         }
         sieve_push_upper16(s, wide_id(child), slot_lo, due);
@@ -995,12 +1126,6 @@ static inline void sieve_consume_spoke_strikes(ZipperSieve *s, uint64_t strike_r
     }
 }
 
-/* Choose palindromic base wheel prime p_b(limit):
-   - Default (cache-fitted hardware mode): keeps WideDag inside L1D (W_13 = 12.5 KiB)
-     or L2 (W_17 = 191 KiB) up to 120M, then promotes to W_19 / W_23.
-   - Pure asymptotic mode (ZIPPER_SUBLINEAR=1): grows p_b# dynamically without
-     any hardcoded prime table while p_b# <= limit / 4 (build cost O(phi(B)) =
-     O(limit / log log limit), up to 16 GiB RAM safety cap at 23#). */
 static uint32_t choose_base_prime(uint64_t limit)
 {
     const char *sub_env = getenv("ZIPPER_SUBLINEAR");
@@ -1064,7 +1189,6 @@ static uint32_t sieve_alloc_walk_fast(ZipperSieve *s, uint64_t prime,
 
     if (prime == 11u) {
         (void)periodic_seek_ge(s->w7_hgaps, 48u, 210u, m_min, c);
-        /* Advance per_idx past m0 so next call returns gap from m0 -> m1! */
     } else if (prime == 13u) {
         (void)periodic_seek_ge(s->w11_hgaps, 480u, 2310u, m_min, c);
     } else {
@@ -1075,8 +1199,6 @@ static uint32_t sieve_alloc_walk_fast(ZipperSieve *s, uint64_t prime,
 
 /* =========================================================================
    Slice Evaluator (Used by Both 1T Fast Path and 14-Core Worker Threads!)
-   Evaluates root_ref covering [slice_start, slice_start + slice_ext) up to
-   inclusive `limit`. If out_primes != NULL, writes discovered primes in order.
    ========================================================================= */
 
 static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
@@ -1114,7 +1236,8 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
     s.due_here = WALK_NONE;
     s.overflow_waiters = WALK_NONE;
 
-    /* Count striker primes <= sqrt_hi for single exact allocation */
+    zframe_ensure_capacity(&s.lframe, shared_wdag->configured_arity);
+
     uint32_t max_walks = 16u;
     for (uint32_t i = 0; i < shared_chunks->prime_count; ++i) {
         if (shared_chunks->primes[i] > sqrt_hi)
@@ -1130,7 +1253,6 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
         abort();
     s.walk_cap = wcap;
 
-    /* Seed all striker primes p in (base_prime, sqrt_hi] that hit this slice */
     uint32_t due = WALK_NONE;
     static const uint32_t kExtra[2] = { 11u, 13u };
     for (size_t e = 0; e < 2u; ++e) {
@@ -1199,7 +1321,6 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
     }
 
     uint64_t count = 0u;
-    /* Slice starting at 1 emits the base wheel primes {2..base_prime} first */
     if (slice_start == 1u) {
         static const uint32_t kSmall6[6] = { 2u, 3u, 5u, 7u, 11u, 13u };
         for (size_t i = 0; i < 6u; ++i) {
@@ -1226,24 +1347,21 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
     for (;;) {
         if (!s.lframe.active) {
             uint64_t skipped = 0u;
-            /* record_horizon = 1u because all striker primes are already pre-seeded! */
-            if (!sieve_advance_to_super256(&s, count_only, 1u, limit, &skipped))
+            if (!sieve_advance_to_super_dyn(&s, count_only, 1u, limit, &skipped))
                 break;
             count += skipped;
         }
 
-        ZipFrame256 *lf = &s.lframe;
+        ZipFrameDyn *lf = &s.lframe;
         uint64_t base_abs = slice_start + lf->sub_start;
         if (base_abs > limit)
             break;
 
-        const WideSpoke256 *spk = &shared_wdag->super_spokes[lf->super_id];
+        const WideSuperMeta *meta = &shared_wdag->super_meta[lf->super_id];
         bool full_in_limit = (slice_start + lf->sub_end) <= (limit + 1u);
 
-        /* Ultra-fast entire Strike-Free Super256 short-circuit in count mode */
-        if (count_only && full_in_limit &&
-            ((lf->waiter_mask[0] | lf->waiter_mask[1] |
-              lf->waiter_mask[2] | lf->waiter_mask[3]) == 0u)) {
+        /* Entire Strike-Free SuperDyn O(1) short-circuit in count mode */
+        if (count_only && full_in_limit && lf->root_mask == 0u) {
             count += (uint64_t)(lf->arity - lf->cur_slot);
             ++s.subtree_skips;
             lf->active = 0u;
@@ -1252,7 +1370,7 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
 
         while (lf->cur_slot < lf->arity) {
             uint32_t cur = lf->cur_slot;
-            uint32_t next_hit = mask256_next_set(lf->waiter_mask, cur, lf->arity);
+            uint32_t next_hit = zframe_next_set(lf, cur, lf->arity);
 
             if (next_hit > cur) {
                 if (full_in_limit) {
@@ -1261,22 +1379,42 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
                         if (next_hit - cur > 1u)
                             ++s.subtree_skips;
                     } else {
-                        uint32_t s_idx = cur;
-                        if (s_idx == 0u) {
-                            out_primes[count++] = base_abs;
-                            s_idx = 1u;
+                        uint32_t pos_slot = cur;
+                        while (pos_slot < next_hit) {
+                            uint32_t b = pos_slot >> 8;
+                            uint32_t low_lo = pos_slot & 255u;
+                            uint32_t blk_end = (b + 1u) << 8;
+                            uint32_t stop_slot = next_hit < blk_end ? next_hit : blk_end;
+                            uint32_t low_hi = stop_slot - (b << 8);
+
+                            uint32_t b_start = 0u;
+                            if (meta->depth >= 3u && b > 0u) {
+                                uint32_t pb = b - 1u;
+                                b_start = shared_wdag->super_rows32[meta->lvl_row_off[0] + (pb >> 4)].end[pb & 15u];
+                            }
+                            uint64_t sub_base_abs = base_abs + (uint64_t)b_start;
+                            const WideSpoke256 *spk = &shared_wdag->super_spokes[meta->sub256_base + b];
+
+                            uint32_t j = low_lo;
+                            if (j == 0u) {
+                                out_primes[count++] = sub_base_abs;
+                                j = 1u;
+                            }
+                            if (j < low_hi) {
+                                const uint16_t *prev_ends = &spk->spoke_end[j - 1u];
+                                uint32_t n_emit = low_hi - j;
+                                uint64_t *dst = &out_primes[count];
+                                for (uint32_t k = 0; k < n_emit; ++k)
+                                    dst[k] = sub_base_abs + (uint64_t)prev_ends[k];
+                                count += n_emit;
+                            }
+                            pos_slot = stop_slot;
                         }
-                        const uint16_t *prev_ends = &spk->spoke_end[s_idx - 1u];
-                        uint32_t n_emit = next_hit - s_idx;
-                        uint64_t *dst = &out_primes[count];
-                        for (uint32_t k = 0; k < n_emit; ++k)
-                            dst[k] = base_abs + (uint64_t)prev_ends[k];
-                        count += n_emit;
                     }
                     lf->cur_slot = next_hit;
                 } else {
                     for (uint32_t s_idx = cur; s_idx < next_hit; ++s_idx) {
-                        uint64_t pos = base_abs + (s_idx ? (uint64_t)spk->spoke_end[s_idx - 1u] : 0u);
+                        uint64_t pos = base_abs + (uint64_t)wide_super_dyn_spoke_offset(shared_wdag, meta, s_idx);
                         if (pos > limit) {
                             lf->cur_slot = lf->arity;
                             goto done_slice;
@@ -1292,15 +1430,13 @@ static uint64_t evaluate_slice_zipper(const WideDag *shared_wdag,
             if (lf->cur_slot >= lf->arity)
                 break;
 
-            /* Consume composite strike at lf->cur_slot */
             uint32_t hit_slot = lf->cur_slot;
-            uint64_t rel_off = hit_slot ? (uint64_t)spk->spoke_end[hit_slot - 1u] : 0u;
+            uint64_t rel_off = (uint64_t)wide_super_dyn_spoke_offset(shared_wdag, meta, hit_slot);
             if (!full_in_limit && (base_abs + rel_off) > limit)
                 goto done_slice;
 
             lf->cur_slot = hit_slot + 1u;
-            uint32_t w = hit_slot >> 6;
-            lf->waiter_mask[w] &= ~(UINT64_C(1) << (hit_slot & 63u));
+            zframe_clear_slot(lf, hit_slot);
             sieve_consume_spoke_strikes(&s, lf->sub_start + rel_off,
                                         lf->slot_waiters[hit_slot]);
         }
@@ -1315,17 +1451,22 @@ done_slice:
         __asm__("" : "+r"(mem));
 #endif
         mem += wc << 4;
+        mem += zframe_memory_bytes(&s.lframe);
         *tel_out = (ZipperTelemetry){
             .wide_cmps = s.wide_cmps,
+            .simd_stages = s.simd_stages,
             .wasted_hits = s.wasted_hits,
             .lca_probes = s.lca_probes,
             .deferred_strikes = s.deferred_strikes,
             .subtree_skips = s.subtree_skips,
             .max_base_prime = base_prime,
+            .super_arity = shared_wdag->configured_arity,
+            .super_depth = shared_wdag->configured_depth,
             .peak_memory_bytes = mem
         };
     }
 
+    zframe_destroy(&s.lframe);
     for (uint32_t i = 0; i < s.walk_count; ++i)
         free(s.cold[i].step_ext);
     free(s.hot);
@@ -1352,7 +1493,7 @@ typedef struct {
     uint32_t slice_root;
     uint32_t base_prime;
     ZipperTelemetry tel;
-    uint8_t pad[104];
+    uint8_t pad[88];
 } WorkerTask;
 
 _Static_assert(sizeof(WorkerTask) == 256, "WorkerTask must be 256 bytes (power of 2)");
@@ -1364,8 +1505,8 @@ typedef struct {
     pthread_t tids[MAX_POOL_THREADS];
     WorkerTask tasks[MAX_POOL_THREADS];
     uint32_t hw_threads;
-    uint32_t pool_size;      /* Spawned background threads = hw_threads - 1 */
-    uint32_t active_workers; /* Background workers participating in current job */
+    uint32_t pool_size;
+    uint32_t active_workers;
     uint32_t finished_workers;
     uint64_t generation;
     bool initialized;
@@ -1457,8 +1598,6 @@ static uint32_t resolve_thread_count(uint64_t limit, uint32_t requested)
     return g_pool.hw_threads;
 }
 
-/* Executes parallel (or 1T) full-range [2, limit] sieve; if slabs_out != NULL,
-   returns per-worker allocated prime slabs and lengths. */
 static uint64_t execute_parallel_sieve(uint64_t limit, uint32_t requested_threads,
                                        uint64_t ***slabs_out, uint32_t **slab_lens_out,
                                        uint32_t *slab_count_out,
@@ -1488,12 +1627,16 @@ static uint64_t execute_parallel_sieve(uint64_t limit, uint32_t requested_thread
             memset(tel_out, 0, sizeof(*tel_out));
             tel_out->max_base_prime = 2u;
             tel_out->threads_used = 1u;
+            tel_out->super_arity = 16u;
+            tel_out->super_depth = 1u;
         }
         return cnt;
     }
 
     uint32_t nthreads = resolve_thread_count(limit, requested_threads);
     uint32_t base_p = choose_base_prime(limit);
+    bool forced_d = false;
+    uint32_t super_d = wide_dag_choose_super_depth(limit, &forced_d);
 
     WideDag wdag;
     uint32_t init_ncap = (base_p >= 19u) ? 512u : 64u;
@@ -1502,19 +1645,59 @@ static uint64_t execute_parallel_sieve(uint64_t limit, uint32_t requested_thread
 
     uint8_t *w7_hg = NULL;
     uint8_t *w11_hg = NULL;
-    uint8_t *w13_shared = NULL;
     if (base_p < 11u)
         (void)wide_dag_build_spoke_wheel(NULL, 7u, NULL, NULL, NULL, &w7_hg);
     if (base_p < 13u)
         (void)wide_dag_build_spoke_wheel(NULL, 11u, NULL, NULL, NULL, &w11_hg);
 
-    uint64_t base_period = 0u, base_phi = 0u, pal_strikes = 0u;
-    uint32_t base_root = wide_dag_build_spoke_wheel(
-        &wdag, base_p, &base_period, &base_phi, &pal_strikes,
-        (base_p == 13u) ? &w13_shared : NULL);
+    uint64_t raw_period = 0u, raw_phi = 0u, pal_strikes = 0u;
+    uint8_t *raw_base_hg = NULL;
+    (void)wide_dag_build_spoke_wheel(NULL, base_p, &raw_period, &raw_phi,
+                                     &pal_strikes, &raw_base_hg);
 
-    SpokeChunkBank *chunks = spchunk_create(limit, w13_shared);
-    free(w13_shared);
+    uint64_t rem_raw = 0;
+    uint64_t total_raw_copies = divmod_u64_nomul(limit, raw_period, &rem_raw) + 1u;
+    uint64_t est_total_spokes = wheel_shift_add_mul(raw_phi, total_raw_copies);
+
+    /* Ensure parallel worker slices retain >= 8 super-nodes per worker unless
+       ZIPPER_SUPER_DEPTH was explicitly forced by caller. */
+    if (!forced_d && nthreads > 1u) {
+        while (super_d > 2u) {
+            uint64_t k_try = UINT64_C(1) << (super_d << 2);
+            uint64_t min_spokes = wheel_shift_add_mul((uint64_t)nthreads << 3, k_try);
+            if (min_spokes <= est_total_spokes)
+                break;
+            --super_d;
+        }
+    }
+
+    /* Cross-period tiling: if raw_phi < K(n), tile enough copies of raw_base_hg
+       so compiled super-nodes achieve full K(n) = 16^super_d width! */
+    uint64_t target_k = UINT64_C(1) << (super_d << 2);
+    uint64_t tile_copies = 1u;
+    if (raw_phi < target_k && total_raw_copies > 1u) {
+        uint64_t rem_tc = 0;
+        tile_copies = divmod_u64_nomul(target_k + raw_phi - 1u, raw_phi, &rem_tc);
+        if (tile_copies > total_raw_copies)
+            tile_copies = total_raw_copies;
+        if (nthreads > 1u) {
+            uint64_t rem_lim = 0;
+            uint64_t max_tile = divmod_u64_nomul(total_raw_copies, nthreads, &rem_lim);
+            if (max_tile < 1u)
+                max_tile = 1u;
+            if (tile_copies > max_tile)
+                tile_copies = max_tile;
+        }
+    }
+
+    uint32_t base_root = wide_dag_compile_spokes_dyn(
+        &wdag, raw_base_hg, raw_phi, tile_copies, super_d);
+    uint64_t base_period = wheel_shift_add_mul(raw_period, tile_copies);
+    uint64_t base_phi = wheel_shift_add_mul(raw_phi, tile_copies);
+
+    SpokeChunkBank *chunks = spchunk_create(
+        limit, (base_p == 13u) ? raw_base_hg : NULL);
+    free(raw_base_hg);
 
     uint32_t first_striker = 17u;
     if (base_p < 13u) {
@@ -1568,7 +1751,6 @@ static uint64_t execute_parallel_sieve(uint64_t limit, uint32_t requested_thread
         return cnt;
     }
 
-    /* Partition total units evenly across nthreads workers (0 div inside loop!) */
     uint32_t *units = NULL;
     uint32_t u_per_period = wide_dag_extract_base_units(&wdag, &units);
     uint64_t total_units = wheel_shift_add_mul(total_copies, u_per_period);
@@ -1628,7 +1810,6 @@ static uint64_t execute_parallel_sieve(uint64_t limit, uint32_t requested_thread
     }
     free(units);
 
-    /* Dispatch workers 1 .. actual_t - 1 on pool, run worker 0 on calling thread! */
     pthread_mutex_lock(&g_pool.mtx);
     uint32_t bg = actual_t > 1u ? (actual_t - 1u) : 0u;
     for (uint32_t i = 1u; i <= bg; ++i) {
@@ -1690,6 +1871,7 @@ static uint64_t execute_parallel_sieve(uint64_t limit, uint32_t requested_thread
         for (uint32_t i = 1u; i <= bg; ++i) {
             const ZipperTelemetry *ti = &g_pool.tasks[i].tel;
             agg.wide_cmps += ti->wide_cmps;
+            agg.simd_stages += ti->simd_stages;
             agg.wasted_hits += ti->wasted_hits;
             agg.lca_probes += ti->lca_probes;
             agg.deferred_strikes += ti->deferred_strikes;
@@ -1728,7 +1910,7 @@ uint64_t zipper_sieve_count(uint64_t limit, ZipperTelemetry *tel_out)
 }
 
 /* =========================================================================
-   Streaming ZipperSieve (Supports Unbounded Step-by-1 & Hooked Mode!)
+   Streaming ZipperSieve (Supports Unbounded Step-by-1 & Dynamic K(n)!)
    ========================================================================= */
 
 static void streaming_record_dormant(ZipperSieve *s, uint64_t p)
@@ -1765,13 +1947,6 @@ static void streaming_record_dormant(ZipperSieve *s, uint64_t p)
 
 static void streaming_open_next_window(ZipperSieve *s, uint64_t caller_limit)
 {
-    /* Telescoping aligned epochs starting from 1:
-       Stage 0: W_7   (B=210),       1 copy   -> [1, 211)
-       Stage 1: W_7   (B=210),      10 copies -> [211, 2311)
-       Stage 2: W_11  (B=2310),     12 copies -> [2311, 30031)
-       Stage 3: W_13  (B=30030),    16 copies -> [30031, 510511)
-       Stage 4: W_17  (B=510510),   18 copies -> [510511, 9699691)
-       Stage 5+: W_19 (B=9699690),  up to 16 copies */
     s->win_start += s->win_ext;
     uint64_t target = s->max_limit_hint > caller_limit ? s->max_limit_hint : caller_limit;
 
@@ -1816,7 +1991,6 @@ static void streaming_open_next_window(ZipperSieve *s, uint64_t caller_limit)
     }
 
     if (promote_to != 0u) {
-        /* Evict promoted prime's walk from overflow_waiters */
         uint32_t kept = WALK_NONE;
         uint32_t wid = s->overflow_waiters;
         while (wid != WALK_NONE) {
@@ -1828,6 +2002,11 @@ static void streaming_open_next_window(ZipperSieve *s, uint64_t caller_limit)
             wid = nxt;
         }
         s->overflow_waiters = kept;
+
+        uint64_t horizon = target > (s->win_start << 1) ? target : (s->win_start << 4);
+        uint32_t dyn_d = wide_dag_choose_super_depth(horizon, NULL);
+        s->wdag.configured_depth = dyn_d;
+        s->wdag.configured_arity = UINT32_C(1) << (dyn_d << 2);
 
         uint64_t pal_st = 0u;
         s->wide_base_ref = wide_dag_build_spoke_wheel(
@@ -1865,7 +2044,6 @@ static void streaming_open_next_window(ZipperSieve *s, uint64_t caller_limit)
         uint64_t init_ord = dp.square - s->win_start;
         uint32_t v_idx = 0u;
         if (dp.prime >= 17u) {
-            /* Find index of dp.prime in s->chunks->primes */
             spchunk_ensure_for_limit(s->chunks, win_end, 17u);
             while (v_idx < s->chunks->prime_count &&
                    s->chunks->primes[v_idx] < dp.prime)
@@ -1890,6 +2068,13 @@ ZipperSieve *zipper_sieve_open(uint64_t max_limit_hint, const SieveHooks *hooks)
     }
     s->dag_view = &s->wdag;
     SIEVE_BIND_HOOKS(s, hooks);
+
+    uint32_t init_d = max_limit_hint
+                          ? wide_dag_choose_super_depth(max_limit_hint, NULL)
+                          : 1u;
+    s->wdag.configured_depth = init_d;
+    s->wdag.configured_arity = UINT32_C(1) << (init_d << 2);
+    zframe_ensure_capacity(&s->lframe, s->wdag.configured_arity);
 
     uint64_t pal_st = 0u;
     s->wide_base_ref = wide_dag_build_spoke_wheel(
@@ -1936,29 +2121,29 @@ int zipper_sieve_next(ZipperSieve *s, uint64_t limit, uint64_t *prime_out)
 
         if (!s->lframe.active) {
             uint64_t dummy = 0u;
-            if (!sieve_advance_to_super256(s, false, UINT64_MAX, limit, &dummy))
+            if (!sieve_advance_to_super_dyn(s, false, UINT64_MAX, limit, &dummy))
                 continue;
         }
 
-        ZipFrame256 *lf = &s->lframe;
+        ZipFrameDyn *lf = &s->lframe;
         if (lf->cur_slot >= lf->arity) {
             lf->active = 0u;
             continue;
         }
 
-        const WideSpoke256 *spk = &dag->super_spokes[lf->super_id];
+        const WideSuperMeta *meta = &dag->super_meta[lf->super_id];
         uint32_t slot = lf->cur_slot;
-        uint64_t rel_off = slot ? (uint64_t)spk->spoke_end[slot - 1u] : 0u;
+        uint64_t rel_off = (uint64_t)wide_super_dyn_spoke_offset(dag, meta, slot);
         uint64_t strike_rel = lf->sub_start + rel_off;
         uint64_t pos = s->win_start + strike_rel;
         if (pos > limit)
             return 0;
 
         lf->cur_slot = slot + 1u;
-        uint32_t w = slot >> 6;
-        uint64_t bit = UINT64_C(1) << (slot & 63u);
+        uint32_t w0 = slot >> 6;
+        uint64_t bit0 = UINT64_C(1) << (slot & 63u);
 
-        if ((lf->waiter_mask[w] & bit) == 0u) {
+        if ((lf->l0_mask[w0] & bit0) == 0u) {
             streaming_record_dormant(s, pos);
             SIEVE_HOOK_DISCOVER(s, pos,
                                 ((SieveHookView){ pos, s->win_start + s->win_ext,
@@ -1967,14 +2152,15 @@ int zipper_sieve_next(ZipperSieve *s, uint64_t limit, uint64_t *prime_out)
             return 1;
         }
 
-        lf->waiter_mask[w] &= ~bit;
+        zframe_clear_slot(lf, slot);
         sieve_consume_spoke_strikes(s, strike_rel, lf->slot_waiters[slot]);
     }
 }
 
 void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out)
 {
-    size_t mem = sizeof(*s) + wide_dag_memory_bytes(&s->wdag);
+    size_t mem = sizeof(*s) + wide_dag_memory_bytes(&s->wdag) +
+                 zframe_memory_bytes(&s->lframe);
     if (s->owns_chunks)
         mem += spchunk_memory_bytes(s->chunks);
     size_t wc = s->walk_cap;
@@ -1987,6 +2173,7 @@ void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out)
 
     *out = (ZipperTelemetry){
         .wide_cmps = s->wide_cmps,
+        .simd_stages = s->simd_stages,
         .wasted_hits = s->wasted_hits,
         .lca_probes = s->lca_probes,
         .deferred_strikes = s->deferred_strikes,
@@ -1996,6 +2183,8 @@ void zipper_sieve_telemetry(const ZipperSieve *s, ZipperTelemetry *out)
         .wide_nodes_created = s->wdag.nodes_created + s->wdag.super_created,
         .max_base_prime = s->base_prime,
         .threads_used = 1u,
+        .super_arity = s->wdag.configured_arity,
+        .super_depth = s->wdag.configured_depth,
         .peak_memory_bytes = mem
     };
 }
@@ -2004,6 +2193,7 @@ void zipper_sieve_close(ZipperSieve *s)
 {
     if (!s)
         return;
+    zframe_destroy(&s->lframe);
     for (uint32_t i = 0; i < s->walk_count; ++i)
         free(s->cold[i].step_ext);
     free(s->hot);
@@ -2613,7 +2803,8 @@ bool zipper_wheel_step_to(ZipperWheelBuilder *wb, uint64_t inclusive_pos)
 #ifdef SIEVE_ENABLE_HOOKS
             WalkColdBin *c = &wb->cold[wb->hot[wid].cold_id];
             uint64_t coal_hint = wb_trailing_spine_gap(wb) + 1u;
-            SIEVE_HOOK_STRIKE(wb, c->prime, wb->cursor_pos, 1u, coal_hint);
+            SIEVE_HOOK_STRIKE(wb, wb->cold[wb->hot[wid].cold_id].prime, wb->cursor_pos, 1u, coal_hint);
+            (void)c;
 #endif
             wb_advance_walk(wb, wid);
 

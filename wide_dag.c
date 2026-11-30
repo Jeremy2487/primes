@@ -21,6 +21,45 @@ static inline uint32_t wide_hash_children(const uint32_t refs[16], uint32_t arit
     return (uint32_t)h;
 }
 
+uint32_t wide_dag_super_depth_for_bits(uint64_t bit_len)
+{
+    if (bit_len < 4u)
+        return 1u;
+    uint32_t e = 63u - (uint32_t)__builtin_clzll(bit_len);
+    uint32_t frac2 = (uint32_t)((bit_len >> (e - 2u)) & UINT64_C(3));
+    uint64_t lam4 = ((uint64_t)e << 2) | (uint64_t)frac2;
+    uint64_t sq = wheel_shift_add_mul(lam4, lam4);
+    uint64_t three_sq = sq << 1;
+#if defined(__clang__) || defined(__GNUC__)
+    __asm__("" : "+r"(three_sq));
+#endif
+    three_sq += sq;
+    uint64_t d = (three_sq - 1u) >> 8;
+    return d < 1u ? 1u : (uint32_t)d;
+}
+
+uint32_t wide_dag_choose_super_depth(uint64_t limit, bool *forced_out)
+{
+    if (forced_out)
+        *forced_out = false;
+    const char *env = getenv("ZIPPER_SUPER_DEPTH");
+    if (env && *env) {
+        unsigned long v = strtoul(env, NULL, 10);
+        if (v >= 1ul && v <= WIDE_MAX_SUPER_DEPTH) {
+            if (forced_out)
+                *forced_out = true;
+            return (uint32_t)v;
+        }
+    }
+    uint64_t bit_len = (limit >= 16u)
+                           ? (uint64_t)(64 - __builtin_clzll(limit))
+                           : 4u;
+    uint32_t d = wide_dag_super_depth_for_bits(bit_len);
+    if (d > WIDE_MAX_SUPER_DEPTH)
+        d = WIDE_MAX_SUPER_DEPTH;
+    return d;
+}
+
 static void wide_grow_nodes(WideDag *wdag)
 {
     uint32_t ncap = wdag->node_cap ? (wdag->node_cap << 1) : 64u;
@@ -32,21 +71,44 @@ static void wide_grow_nodes(WideDag *wdag)
     wdag->node_cap = ncap;
 }
 
-static void wide_ensure_super_cap(WideDag *wdag, uint32_t needed)
+static void wide_ensure_super_meta_cap(WideDag *wdag, uint32_t needed)
 {
     if (needed <= wdag->super_cap)
         return;
     uint32_t scap = wdag->super_cap ? wdag->super_cap : 32u;
     while (scap < needed)
         scap <<= 1;
-    wdag->super_groups = realloc(wdag->super_groups, (size_t)scap << 5);
-    wdag->super_spokes = realloc(wdag->super_spokes, (size_t)scap << 9);
-    wdag->super_arity = realloc(wdag->super_arity, (size_t)scap << 2);
-    wdag->super_extent = realloc(wdag->super_extent, (size_t)scap << 2);
-    if (!wdag->super_groups || !wdag->super_spokes ||
-        !wdag->super_arity || !wdag->super_extent)
+    wdag->super_meta = realloc(wdag->super_meta, (size_t)scap << 6);
+    if (!wdag->super_meta)
         abort();
     wdag->super_cap = scap;
+}
+
+static void wide_ensure_sub256_cap(WideDag *wdag, uint32_t needed)
+{
+    if (needed <= wdag->sub256_cap)
+        return;
+    uint32_t cap = wdag->sub256_cap ? wdag->sub256_cap : 32u;
+    while (cap < needed)
+        cap <<= 1;
+    wdag->super_groups = realloc(wdag->super_groups, (size_t)cap << 5);
+    wdag->super_spokes = realloc(wdag->super_spokes, (size_t)cap << 9);
+    if (!wdag->super_groups || !wdag->super_spokes)
+        abort();
+    wdag->sub256_cap = cap;
+}
+
+static void wide_ensure_row32_cap(WideDag *wdag, uint32_t needed)
+{
+    if (needed <= wdag->row32_cap)
+        return;
+    uint32_t cap = wdag->row32_cap ? wdag->row32_cap : 32u;
+    while (cap < needed)
+        cap <<= 1;
+    wdag->super_rows32 = realloc(wdag->super_rows32, (size_t)cap << 6);
+    if (!wdag->super_rows32)
+        abort();
+    wdag->row32_cap = cap;
 }
 
 static void wide_rehash(WideDag *wdag)
@@ -99,6 +161,10 @@ bool wide_dag_init(WideDag *wdag, uint32_t initial_node_cap)
     wdag->node_cap = cap;
     wdag->node_count = 1u;
     wdag->super_count = 1u;
+    wdag->sub256_count = 0u;
+    wdag->row32_count = 0u;
+    wdag->configured_depth = 2u;
+    wdag->configured_arity = 256u;
     wdag->bucket_mask = bcap - 1u;
     return true;
 }
@@ -108,10 +174,10 @@ void wide_dag_destroy(WideDag *wdag)
     free(wdag->nodes);
     free(wdag->opens16);
     free(wdag->hash_next);
+    free(wdag->super_meta);
     free(wdag->super_groups);
     free(wdag->super_spokes);
-    free(wdag->super_arity);
-    free(wdag->super_extent);
+    free(wdag->super_rows32);
     free(wdag->buckets);
     memset(wdag, 0, sizeof(*wdag));
 }
@@ -130,16 +196,16 @@ size_t wide_dag_memory_bytes(const WideDag *wdag)
 #endif
     mem += ncap << 2;
 
-    size_t scap = wdag->super_cap;
-    mem += scap << 9;
+    mem += (size_t)wdag->super_cap << 6;
+    mem += (size_t)wdag->row32_cap << 6;
+
+    size_t b256 = wdag->sub256_cap;
+    mem += b256 << 9;
 #if defined(__clang__) || defined(__GNUC__)
     __asm__("" : "+r"(mem));
 #endif
-    mem += scap << 5;
-#if defined(__clang__) || defined(__GNUC__)
-    __asm__("" : "+r"(mem));
-#endif
-    mem += scap << 3;
+    mem += b256 << 5;
+
     mem += (size_t)(wdag->bucket_mask + 1u) << 2;
     return mem;
 }
@@ -207,31 +273,107 @@ static uint32_t wide_intern_node(WideDag *wdag, const uint32_t refs[16], uint32_
     return wide_make_node(id);
 }
 
-static uint32_t wide_alloc_super256(WideDag *wdag, const uint8_t *hgaps, uint32_t arity)
+static uint32_t wide_alloc_super_dyn(WideDag *wdag, const uint8_t *w_hgap,
+                                     uint64_t base_phi, uint64_t *cur_mod_idx,
+                                     uint32_t arity)
 {
-    wide_ensure_super_cap(wdag, wdag->super_count + 1u);
-    uint32_t id = wdag->super_count++;
-    ++wdag->super_created;
-
-    WideGroup16 *grp = &wdag->super_groups[id];
-    WideSpoke256 *spk = &wdag->super_spokes[id];
-
-    uint32_t cum = 0;
-    for (uint32_t i = 0; i < 256u; ++i) {
-        if (i < arity) {
-            cum += (uint32_t)hgaps[i] << 1;
-            spk->spoke_end[i] = (uint16_t)cum;
-        } else {
-            spk->spoke_end[i] = UINT16_MAX;
+    uint32_t eff_depth = 1u;
+    if (arity > 16u) {
+        eff_depth = 2u;
+        uint32_t cap = 256u;
+        while (cap < arity && eff_depth < WIDE_MAX_SUPER_DEPTH) {
+            cap <<= 4;
+            ++eff_depth;
         }
     }
-    for (uint32_t g = 0; g < 16u; ++g) {
-        uint32_t last = (g << 4) + 15u;
-        grp->group_end[g] = spk->spoke_end[last];
+
+    uint32_t n_sub256 = (arity + 255u) >> 8;
+    wide_ensure_super_meta_cap(wdag, wdag->super_count + 1u);
+    wide_ensure_sub256_cap(wdag, wdag->sub256_count + n_sub256);
+
+    uint32_t super_id = wdag->super_count++;
+    ++wdag->super_created;
+
+    uint32_t sub_base = wdag->sub256_count;
+    wdag->sub256_count += n_sub256;
+
+    WideSuperMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.depth = eff_depth;
+    meta.arity = arity;
+    meta.sub256_base = sub_base;
+    meta.sub256_count = n_sub256;
+
+    uint32_t lvl0_off = 0u;
+    uint32_t rows_u0 = 0u;
+    if (eff_depth >= 3u) {
+        rows_u0 = (n_sub256 + 15u) >> 4;
+        lvl0_off = wdag->row32_count;
+        wide_ensure_row32_cap(wdag, lvl0_off + rows_u0);
+        wdag->row32_count += rows_u0;
+        meta.lvl_row_off[0] = lvl0_off;
     }
-    wdag->super_arity[id] = arity;
-    wdag->super_extent[id] = cum;
-    return wide_make_super256(id);
+
+    uint32_t total_cum = 0u;
+    uint64_t mod_i = *cur_mod_idx;
+
+    for (uint32_t b = 0; b < n_sub256; ++b) {
+        uint32_t rem_spokes = arity - (b << 8);
+        uint32_t sub_ar = rem_spokes > 256u ? 256u : rem_spokes;
+        WideGroup16 *grp = &wdag->super_groups[sub_base + b];
+        WideSpoke256 *spk = &wdag->super_spokes[sub_base + b];
+
+        uint32_t local_cum = 0u;
+        for (uint32_t i = 0; i < 256u; ++i) {
+            if (i < sub_ar) {
+                uint8_t hg = w_hgap[mod_i];
+                if (++mod_i == base_phi)
+                    mod_i = 0u;
+                local_cum += (uint32_t)hg << 1;
+                spk->spoke_end[i] = (uint16_t)local_cum;
+            } else {
+                spk->spoke_end[i] = UINT16_MAX;
+            }
+        }
+        for (uint32_t g = 0; g < 16u; ++g)
+            grp->group_end[g] = spk->spoke_end[(g << 4) + 15u];
+
+        total_cum += local_cum;
+        if (eff_depth >= 3u)
+            wdag->super_rows32[lvl0_off + (b >> 4)].end[b & 15u] = total_cum;
+    }
+
+    *cur_mod_idx = mod_i;
+    meta.total_ext = total_cum;
+
+    if (eff_depth >= 3u) {
+        uint32_t padded_u0 = rows_u0 << 4;
+        for (uint32_t t = n_sub256; t < padded_u0; ++t)
+            wdag->super_rows32[lvl0_off + (t >> 4)].end[t & 15u] = UINT32_MAX;
+
+        uint32_t prev_rows = rows_u0;
+        uint32_t prev_off = lvl0_off;
+        for (uint32_t u = 1u; u + 2u < eff_depth; ++u) {
+            uint32_t cur_rows = (prev_rows + 15u) >> 4;
+            uint32_t cur_off = wdag->row32_count;
+            wide_ensure_row32_cap(wdag, cur_off + cur_rows);
+            wdag->row32_count += cur_rows;
+            meta.lvl_row_off[u] = cur_off;
+
+            uint32_t padded_cur = cur_rows << 4;
+            for (uint32_t r = 0; r < padded_cur; ++r) {
+                uint32_t val = (r < prev_rows)
+                                   ? wdag->super_rows32[prev_off + r].end[15]
+                                   : UINT32_MAX;
+                wdag->super_rows32[cur_off + (r >> 4)].end[r & 15u] = val;
+            }
+            prev_rows = cur_rows;
+            prev_off = cur_off;
+        }
+    }
+
+    wdag->super_meta[super_id] = meta;
+    return wide_make_super(super_id);
 }
 
 typedef struct {
@@ -274,22 +416,43 @@ static uint32_t wide_finish_levels(WideDag *wdag, WideBuildLevel lvls[12])
     return carry;
 }
 
-uint32_t wide_dag_compile_spokes(WideDag *wdag, const uint8_t *w_hgap, uint64_t phi)
+uint32_t wide_dag_compile_spokes_dyn(WideDag *wdag, const uint8_t *w_hgap,
+                                     uint64_t base_phi, uint64_t tile_copies,
+                                     uint32_t super_depth)
 {
-    uint64_t num_super = (phi + 255u) >> 8;
-    wide_ensure_super_cap(wdag, wdag->super_count + (uint32_t)num_super + 2u);
+    if (super_depth < 1u)
+        super_depth = 1u;
+    if (super_depth > WIDE_MAX_SUPER_DEPTH)
+        super_depth = WIDE_MAX_SUPER_DEPTH;
+
+    uint32_t max_arity = UINT32_C(1) << (super_depth << 2);
+    wdag->configured_depth = super_depth;
+    wdag->configured_arity = max_arity;
+
+    uint64_t total_phi = wheel_shift_add_mul(base_phi, tile_copies);
+    uint64_t est_supers = (total_phi >> (super_depth << 2)) + 2u;
+    if (est_supers < UINT64_C(0x3fffffff))
+        wide_ensure_super_meta_cap(wdag, wdag->super_count + (uint32_t)est_supers);
 
     WideBuildLevel lvls[12];
     memset(lvls, 0, sizeof(lvls));
 
-    uint64_t off = 0;
-    while (off < phi) {
-        uint32_t chunk = (phi - off) > 256u ? 256u : (uint32_t)(phi - off);
-        uint32_t sref = wide_alloc_super256(wdag, &w_hgap[off], chunk);
+    uint64_t off = 0u;
+    uint64_t mod_idx = 0u;
+    while (off < total_phi) {
+        uint64_t rem = total_phi - off;
+        uint32_t chunk = rem > (uint64_t)max_arity ? max_arity : (uint32_t)rem;
+        uint32_t sref = wide_alloc_super_dyn(wdag, w_hgap, base_phi, &mod_idx, chunk);
         wide_push_level(wdag, lvls, 0, sref);
         off += chunk;
     }
     return wide_finish_levels(wdag, lvls);
+}
+
+uint32_t wide_dag_compile_spokes(WideDag *wdag, const uint8_t *w_hgap, uint64_t phi)
+{
+    uint32_t d = wdag->configured_depth ? wdag->configured_depth : 2u;
+    return wide_dag_compile_spokes_dyn(wdag, w_hgap, phi, 1u, d);
 }
 
 uint32_t wide_dag_build_spoke_wheel(WideDag *wdag, uint32_t max_prime,
@@ -461,7 +624,7 @@ uint32_t wide_dag_extract_base_units(WideDag *wdag, uint32_t **units_out)
         if (!u)
             abort();
         for (uint32_t i = 0; i < s_total; ++i)
-            u[i] = wide_make_super256(i + 1u);
+            u[i] = wide_make_super(i + 1u);
         *units_out = u;
         return s_total;
     }
@@ -476,7 +639,7 @@ uint32_t wide_dag_extract_base_units(WideDag *wdag, uint32_t **units_out)
         uint32_t ar = rem > 16u ? 16u : rem;
         uint32_t refs[16];
         for (uint32_t j = 0; j < ar; ++j)
-            refs[j] = wide_make_super256(cur + j);
+            refs[j] = wide_make_super(cur + j);
         u[k] = wide_intern_node(wdag, refs, ar);
         cur += ar;
     }
@@ -499,7 +662,6 @@ uint32_t wide_dag_build_unit_slice(WideDag *wdag, uint32_t base_root,
     }
 
     if (off_lo == 0u) {
-        /* copy_lo starts at period boundary: fold into full_copies! */
         uint64_t full = copy_hi - copy_lo;
         uint32_t rep = wide_dag_repeat(wdag, base_root, full);
         wide_push_level(wdag, lvls, 0, rep);

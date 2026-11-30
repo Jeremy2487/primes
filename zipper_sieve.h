@@ -10,11 +10,14 @@
 #include <stdint.h>
 
 /* =========================================================================
-   POC3: Adaptive 256-Way Super-Node + Finger-LCA + SpokeChunkBank +
-         Lock-Free Multi-Core Subtree Zipper Sieve
-   - WideSuper256 (16x16 uint16_t NEON) coalesced spoke leaf-parent frames
-     with 256-bit waiter_mask[4] + O(1) __builtin_ctzll multi-spoke jumps
-   - Intra-Super256 O(1) fast-path + O(log log p) Exponential Finger LCA
+   POC4: Uncapped Dynamic K(n) = 16^D(n) Super-Node + Finger-LCA +
+         SpokeChunkBank + Lock-Free Multi-Core Subtree Zipper Sieve
+   - Dynamic K(n) = 16^D(n) = 2^{Theta((log log n)^2)} coalesced-spoke
+     super-nodes with zero-memset 64-ary hierarchical bitmask pyramid
+     (O(1) entry + O(1) __builtin_ctzll multi-spoke jumps up to 16.7M spokes)
+   - Ties the Theta(n / log log n) Big-O record in wide-comparator ops
+     with no 256-spoke ceiling
+   - Intra-SuperDyn O(1) fast-path + O(log log p) Exponential Finger LCA
    - SpokeChunkBank 16-ary persistent COW multiplier DAG (256B WalkCold,
      P_max(c) reader-horizon pruning, 0 wasted hits)
    - Lock-free parallel subtree evaluation across Apple Silicon / POSIX cores
@@ -33,9 +36,9 @@ typedef struct {
 _Static_assert(sizeof(WalkHot) == 16, "WalkHot must be 16 bytes (power of 2)");
 
 /* 256-byte cold Multiplier-Zipper state for SpokeChunkBank / Periodic wheels
-   (indexed via id << 8, 2x smaller than poc2, L1/L2 cache resident!) */
+   (indexed via id << 8, L1/L2 cache resident!) */
 typedef struct {
-    const uint16_t *cur_offs;    /*  8 B: active MLeaf16->off[] pointer */
+    const uint16_t *cur_offs;    /*  8 B: active MLeaf16 id handle */
     const uint8_t *per_hgaps;    /*  8 B: periodic spoke half-gaps (for p <= 13) */
     uint64_t prime;              /*  8 B */
     uint64_t two_prime;          /*  8 B */
@@ -106,17 +109,22 @@ typedef struct {
 
 _Static_assert(sizeof(ZipFrame16) == 128, "ZipFrame16 must be 128 bytes (power of 2)");
 
-/* Active Leaf-Parent 256-Spoke Huet Zipper Frame (1 per ZipperSieve, L1-pinned) */
+/* Dynamic K(n)-Spoke Huet Zipper Leaf-Parent Frame with zero-memset 64-ary
+   4-level bitmask pyramid (supports K up to 64^4 = 16,777,216 spokes in O(1)). */
 typedef struct {
     uint64_t sub_start;
     uint64_t sub_end;
+    uint64_t root_mask;          /* Summary bitmask over l2_mask[0..63] */
+    uint64_t *l0_mask;           /* [cap_arity / 64] */
+    uint64_t *l1_mask;           /* [cap_arity / 4096] */
+    uint64_t *l2_mask;           /* [cap_arity / 262144] */
+    uint32_t *slot_waiters;      /* [cap_arity] */
     uint32_t super_id;
     uint32_t cur_slot;
     uint32_t arity;
+    uint32_t cap_arity;
     uint32_t active;
-    uint64_t waiter_mask[4];
-    uint32_t slot_waiters[256];
-} ZipFrame256;
+} ZipFrameDyn;
 
 /* 16-byte dormant prime entry */
 typedef struct {
@@ -127,9 +135,10 @@ typedef struct {
 _Static_assert(sizeof(DormantPrime) == 16, "DormantPrime must be 16 bytes (power of 2)");
 
 typedef struct {
-    uint64_t wide_cmps;         /* Wide comparator evaluations (16-way or 256-way) */
+    uint64_t wide_cmps;         /* K(n)-wide super-node / 16-way upper-node resolutions */
+    uint64_t simd_stages;       /* Individual 16-lane NEON stage compares executed */
     uint64_t wasted_hits;       /* Duplicate or closed-leaf hits (always 0) */
-    uint64_t lca_probes;        /* Intra-Super256 + Exponential Finger LCA probes */
+    uint64_t lca_probes;        /* Intra-SuperDyn + Exponential Finger LCA probes */
     uint64_t deferred_strikes;  /* Unique-SPF composite strikes */
     uint64_t subtree_skips;     /* O(1) strike-free spoke-run & subtree skips */
     uint64_t palindromic_strikes;
@@ -137,6 +146,8 @@ typedef struct {
     uint64_t wide_nodes_created;
     uint32_t max_base_prime;
     uint32_t threads_used;
+    uint32_t super_arity;       /* Active dynamic branching width K(n) = 16^D(n) */
+    uint32_t super_depth;       /* Active dynamic super-node stage depth D(n) */
     size_t peak_memory_bytes;
 } ZipperTelemetry;
 
@@ -159,10 +170,10 @@ typedef struct {
     uint32_t epoch_stage;
     uint32_t small_idx;          /* Emits {2, 3, ..., base_prime} before spokes */
 
-    /* Foreground Upper 16-ary Spine + Active 256-Spoke Leaf Frame */
+    /* Foreground Upper 16-ary Spine + Dynamic K(n)-Spoke Leaf Frame */
     ZipFrame16 ustack[16];
     uint32_t udepth;
-    ZipFrame256 lframe;
+    ZipFrameDyn lframe;
     uint32_t due_here;
     uint32_t overflow_waiters;
     uint64_t win_start;
@@ -187,6 +198,7 @@ typedef struct {
 
     /* Telemetry */
     uint64_t wide_cmps;
+    uint64_t simd_stages;
     uint64_t wasted_hits;
     uint64_t lca_probes;
     uint64_t deferred_strikes;

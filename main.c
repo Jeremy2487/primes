@@ -30,9 +30,9 @@ static void run_scaling_table(uint64_t max_n)
     /* Warm persistent thread pool once before timing */
     (void)zipper_sieve_count_parallel(UINT64_C(600000), 0u, NULL);
 
-    printf("\n=== POC3 Sublinear Graph Operations (Super256) & 1T vs Multi-Core Speed ===\n");
-    printf("%11s | %9s | %5s | %9s | %8s | %8s | %9s | %8s | %8s\n",
-           "N", "pi(N)", "W_pb", "strikes/N", "lca/strk", "wcmp/stk",
+    printf("\n=== POC4 Dynamic K(N)=16^D(N) Sublinear Graph Operations & Speed ===\n");
+    printf("%11s | %9s | %5s | %7s | %9s | %7s | %7s | %9s | %7s | %7s\n",
+           "N", "pi(N)", "W_pb", "K(N)", "strikes/N", "lca/stk", "wcmp/st",
            "tot_ops/N", "1T(ms)", "MT(ms)");
 
     for (size_t i = 0; i < sizeof(kScales) / sizeof(kScales[0]); ++i) {
@@ -59,8 +59,8 @@ static void run_scaling_table(uint64_t max_n)
         double dstrk = t1.deferred_strikes ? (double)t1.deferred_strikes : 1.0;
         uint64_t tot_ops = t1.deferred_strikes + t1.lca_probes +
                            t1.wide_cmps + t1.subtree_skips;
-        printf("%11" PRIu64 " | %9" PRIu64 " | W_%-3u | %9.5f | %8.3f | %8.3f | %9.5f | %8.2f | %8.2f\n",
-               n, pi1, t1.max_base_prime,
+        printf("%11" PRIu64 " | %9" PRIu64 " | W_%-3u | %7u | %9.5f | %7.3f | %7.3f | %9.5f | %7.2f | %7.2f\n",
+               n, pi1, t1.max_base_prime, t1.super_arity,
                (double)t1.deferred_strikes / dn,
                (double)t1.lca_probes / dstrk,
                (double)t1.wide_cmps / dstrk,
@@ -95,10 +95,12 @@ int main(int argc, char **argv)
         uint64_t pi = zipper_sieve_count_parallel((uint64_t)n, threads, &t);
         uint64_t dt = mono_ns() - t0;
         uint64_t tot_ops = t.deferred_strikes + t.lca_probes + t.wide_cmps + t.subtree_skips;
-        printf("limit=%llu primes=%" PRIu64 " threads=%u base_wheel=W_%u wide_cmps=%" PRIu64
-               " lca_probes=%" PRIu64 " strikes=%" PRIu64 " skips=%" PRIu64
-               " wasted_hits=%" PRIu64 " ops_per_n=%.5f time_ms=%.3f peak_bytes=%zu\n",
-               n, pi, t.threads_used, t.max_base_prime, t.wide_cmps, t.lca_probes,
+        printf("limit=%llu primes=%" PRIu64 " threads=%u base_wheel=W_%u K=%u(D=%u) "
+               "wide_cmps=%" PRIu64 " simd_stages=%" PRIu64 " lca_probes=%" PRIu64
+               " strikes=%" PRIu64 " skips=%" PRIu64 " wasted_hits=%" PRIu64
+               " ops_per_n=%.5f time_ms=%.3f peak_bytes=%zu\n",
+               n, pi, t.threads_used, t.max_base_prime, t.super_arity, t.super_depth,
+               t.wide_cmps, t.simd_stages, t.lca_probes,
                t.deferred_strikes, t.subtree_skips, t.wasted_hits,
                (double)tot_ops / (double)n, (double)dt * 1e-6, t.peak_memory_bytes);
         return 0;
@@ -117,11 +119,12 @@ int main(int argc, char **argv)
     if (stats_only) {
         ZipperTelemetry t;
         zipper_sieve_telemetry(s, &t);
-        printf("limit=%llu primes=%" PRIu64 " base_wheel=W_%u wide_cmps=%" PRIu64
-               " wasted_hits=%" PRIu64 " lca_probes=%" PRIu64
+        printf("limit=%llu primes=%" PRIu64 " base_wheel=W_%u K=%u(D=%u) wide_cmps=%" PRIu64
+               " simd_stages=%" PRIu64 " wasted_hits=%" PRIu64 " lca_probes=%" PRIu64
                " deferred_strikes=%" PRIu64 " subtree_skips=%" PRIu64
                " wide_nodes=%" PRIu64 " peak_bytes=%zu\n",
-               n, count, t.max_base_prime, t.wide_cmps, t.wasted_hits,
+               n, count, t.max_base_prime, t.super_arity, t.super_depth,
+               t.wide_cmps, t.simd_stages, t.wasted_hits,
                t.lca_probes, t.deferred_strikes, t.subtree_skips,
                t.wide_nodes_created, t.peak_memory_bytes);
     }
