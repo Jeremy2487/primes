@@ -1,0 +1,29 @@
+name: C17 Sieve & Lean 4 Formal Proofs
+
+on:
+  push:
+    branches: [ main, subsqrt-coded-sieve ]
+  pull_request:
+
+jobs:
+  c17-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Run C17 Release Oracle Suite (-O3)
+        run: make all test
+      - name: Run AddressSanitizer + UndefinedBehaviorSanitizer Suite
+        run: make asan
+
+  lean4-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Typecheck Zero-Sorry Lean 4 Proofs
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean

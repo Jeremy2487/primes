@@ -1,0 +1,8 @@
+findprime
+test_runner
+test_runner_asan
+*.o
+*.dSYM/
+lean/.lake/
+lean/build/
+.DS_Store
